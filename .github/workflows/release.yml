@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "opencode-keepr-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target/release/opencode-keepr.exe"
+          if (-not (Test-Path $exe)) { throw "release binary was not produced" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  opencode-keepr.exe" | Set-Content "target/release/SHA256SUMS.txt" -Encoding ascii
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe dist/opencode-keepr.exe
+          Copy-Item "target/release/SHA256SUMS.txt" dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-keepr-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^opencode-keepr-', ''
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/opencode-keepr.exe dist/SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag dist/opencode-keepr.exe dist/SHA256SUMS.txt --title "opencode-keepr $version" --generate-notes --repo $env:GITHUB_REPOSITORY
+          }

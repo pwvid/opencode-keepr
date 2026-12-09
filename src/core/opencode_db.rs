@@ -1,0 +1,397 @@
+//! Small, read-mostly helpers around OpenCode's SQLite databases.
+//!
+//! The guard needs to know which chats are still stuck on the free limit, which
+//! ones nobody is using any more, and how to send `continue` to them. OpenCode
+//! stores all of that in `opencode.db` (or a channel-specific `opencode-*.db`)
+//! and in `drafts.sqlite`, so the guard reads the same data OpenCode itself
+//! uses.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
+use serde_json::Value as Json;
+
+use crate::core::paths::{self, Paths};
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionInfo {
+    pub id: String,
+    pub directory: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WorkStats {
+    pub projects: i64,
+    pub sessions: i64,
+}
+
+/// Row counts for the status card.
+pub fn work_stats() -> WorkStats {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return WorkStats::default();
+    };
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+    };
+    WorkStats {
+        projects: count("project"),
+        sessions: count("session_v2"),
+    }
+}
+
+fn open_read(path: &Path) -> Option<Connection> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    Some(conn)
+}
+
+fn open_write(path: &Path) -> Option<Connection> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
+    Some(conn)
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
+/// Chats whose latest row is an `idle` row carrying the free-limit error: still
+/// waiting for help, even if the limit happened before the guard started.
+pub fn stuck_sessions(max_age: u64, min_age: u64) -> Vec<String> {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return Vec::new();
+    };
+    let now_ms = paths::unix_now().saturating_mul(1000) as i64;
+    let cutoff = now_ms - (max_age as i64) * 1000;
+    let end = now_ms - (min_age as i64) * 1000;
+    let sql = "SELECT m.session_id, m.data FROM session_message m JOIN (
+            SELECT session_id, MAX(seq) AS s FROM session_message WHERE session_id IN (
+                SELECT DISTINCT session_id FROM session_message WHERE type = 'idle' AND time_created >= ?1
+            ) GROUP BY session_id
+        ) last ON m.session_id = last.session_id AND m.seq = last.s
+        WHERE m.type = 'idle' AND m.time_created >= ?1 AND m.time_created <= ?2
+        AND m.session_id NOT IN (SELECT id FROM session_v2 WHERE time_archived IS NOT NULL)";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(params![cutoff, end], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        ))
+    });
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        if row.0.is_empty() {
+            continue;
+        }
+        if row.1.contains("provider.free-limit") && !out.contains(&row.0) {
+            out.push(row.0);
+        }
+    }
+    out
+}
+
+/// Chats among `sids` that are archived (put away by the user, or test runs).
+pub fn archived_chats(sids: &[String]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if sids.is_empty() {
+        return out;
+    }
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return out;
+    };
+    let sql = format!(
+        "SELECT id FROM session_v2 WHERE time_archived IS NOT NULL AND id IN ({})",
+        placeholders(sids.len())
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return out;
+    };
+    let values = sids.iter().cloned().map(Value::Text).collect::<Vec<_>>();
+    if let Ok(rows) = stmt.query_map(params_from_iter(values), |row| row.get::<_, String>(0)) {
+        out.extend(rows.flatten());
+    }
+    out
+}
+
+/// Chats nobody is using any more: no real user message and no successful run
+/// in the last three hours. A chat missing from the database is kept.
+pub fn stale_chats(sids: &[String], now: u64) -> HashSet<String> {
+    const HELP_WINDOW: u64 = 3 * 3600;
+    let mut out = HashSet::new();
+    if sids.is_empty() {
+        return out;
+    }
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return out;
+    };
+    let sql = format!(
+        "SELECT session_id, MAX(time_created) FROM session_message WHERE session_id IN ({}) AND (
+            (type = 'user' AND REPLACE(data, ' ', '') NOT LIKE '%\"text\":\"continue\"%')
+            OR (type = 'idle' AND REPLACE(data, ' ', '') LIKE '%\"outcome\":\"succeeded\"%')
+        ) GROUP BY session_id",
+        placeholders(sids.len())
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return out;
+    };
+    let values = sids.iter().cloned().map(Value::Text).collect::<Vec<_>>();
+    let Ok(rows) = stmt.query_map(params_from_iter(values), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+        ))
+    }) else {
+        return out;
+    };
+    let cutoff = ((now.saturating_sub(HELP_WINDOW)) * 1000) as i64;
+    for (sid, last) in rows.flatten() {
+        if last != 0 && last < cutoff {
+            out.insert(sid);
+        }
+    }
+    out
+}
+
+pub fn latest_session() -> Option<SessionInfo> {
+    let db = Paths::opencode_db();
+    let conn = open_read(&db)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, directory, title FROM session_v2
+             WHERE time_archived IS NULL ORDER BY time_updated DESC LIMIT 1",
+        )
+        .ok()?;
+    stmt.query_row([], |row| {
+        Ok(SessionInfo {
+            id: row.get::<_, String>(0).unwrap_or_default(),
+            directory: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        })
+    })
+    .ok()
+    .filter(|info| !info.id.is_empty())
+}
+
+pub fn session_directory(session_id: &str) -> String {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return String::new();
+    };
+    conn.query_row(
+        "SELECT directory FROM session_v2 WHERE id = ?1",
+        [session_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The chat's model as `provider/model#variant`, when the database has it.
+#[allow(dead_code)] // used by the hidden IP test in v1.1
+pub fn model_for(session_id: &str) -> String {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return String::new();
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT model FROM session_v2 WHERE id = ?1",
+            [session_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let Ok(model) = serde_json::from_str::<Json>(&raw) else {
+        return String::new();
+    };
+    let provider = model
+        .get("providerID")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    let id = model.get("id").and_then(Json::as_str).unwrap_or_default();
+    if provider.is_empty() || id.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("{provider}/{id}");
+    if let Some(variant) = model.get("variant").and_then(Json::as_str)
+        && !variant.is_empty()
+        && variant != "default"
+    {
+        out.push('#');
+        out.push_str(variant);
+    }
+    out
+}
+
+/// Delete the client-side free-limit / upsell lockout rows OpenCode Desktop
+/// keeps in `drafts.sqlite`. Even after an IP rotation the UI stays blocked
+/// until these timestamps are purged.
+pub fn clear_free_limit() -> usize {
+    clear_free_limit_at(&drafts_paths())
+}
+
+fn clear_free_limit_at(candidates: &[PathBuf]) -> usize {
+    let mut deleted = 0usize;
+    for path in candidates {
+        let Some(conn) = open_write(path) else {
+            continue;
+        };
+        let result = conn.execute(
+            "DELETE FROM state WHERE key IN ('free-limit', 'go-upsell')
+             OR key LIKE '%free%limit%' OR key LIKE '%quota%exceeded%' OR key LIKE '%upsell%'",
+            [],
+        );
+        if let Ok(count) = result {
+            deleted += count;
+        }
+    }
+    deleted
+}
+
+fn drafts_paths() -> Vec<PathBuf> {
+    let home = paths::home();
+    let roaming = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    vec![
+        roaming.join("ai.opencode.desktop").join("drafts.sqlite"),
+        home.join(".config")
+            .join("ai.opencode.desktop")
+            .join("drafts.sqlite"),
+        home.join(".local")
+            .join("share")
+            .join("opencode")
+            .join("drafts.sqlite"),
+    ]
+}
+
+/// True/false when the database can answer whether a new user message arrived
+/// after `since_ms`, `None` when the chat or database is unavailable.
+pub fn continue_arrived(session_id: &str, since_ms: i64) -> Option<bool> {
+    let db = Paths::opencode_db();
+    let conn = open_read(&db)?;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM session_v2 WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .ok();
+    exists?;
+    let result = conn.query_row(
+        "SELECT 1 FROM session_message
+         WHERE session_id = ?1 AND type = 'user' AND time_created >= ?2 LIMIT 1",
+        params![session_id, since_ms],
+        |row| row.get::<_, i64>(0),
+    );
+    match result {
+        Ok(_) => Some(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Some(false),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_list() {
+        assert_eq!(placeholders(3), "?,?,?");
+    }
+
+    #[test]
+    fn draft_paths_have_the_expected_shape() {
+        let paths = drafts_paths();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.ends_with(Path::new("ai.opencode.desktop").join("drafts.sqlite")))
+        );
+    }
+
+    #[test]
+    fn clears_free_limit_rows_and_keeps_others() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-keepr-drafts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drafts.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO state VALUES
+                ('free-limit', 'x'),
+                ('go-upsell', 'x'),
+                ('some-free-limit-key', 'x'),
+                ('quota-exceeded', 'x'),
+                ('unrelated', 'keep');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let deleted = clear_free_limit_at(&[path.clone(), dir.join("missing.sqlite")]);
+        assert_eq!(deleted, 4);
+        let conn = Connection::open(&path).unwrap();
+        let keys: Vec<String> = conn
+            .prepare("SELECT key FROM state ORDER BY key")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(keys, vec!["unrelated".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "reads the live OpenCode database"]
+    fn live_database_reads() {
+        let stuck = stuck_sessions(30 * 60, 0);
+        println!("stuck: {stuck:?}");
+        println!("latest: {:?}", latest_session());
+        println!(
+            "model: {}",
+            latest_session()
+                .map(|s| model_for(&s.id))
+                .unwrap_or_default()
+        );
+        let sids = vec![latest_session().map(|s| s.id).unwrap_or_default()];
+        println!("archived: {:?}", archived_chats(&sids));
+        println!("stale: {:?}", stale_chats(&sids, paths::unix_now()));
+        println!("directory: {}", session_directory(&sids[0]));
+    }
+}

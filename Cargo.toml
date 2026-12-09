@@ -1,0 +1,43 @@
+[package]
+name = "opencode-keepr"
+version = "1.0.0"
+edition = "2024"
+description = "opencode-keepr - native Rust control center for OpenCode"
+license = "MIT"
+repository = "https://github.com/pwvid/opencode-keepr"
+readme = "README.md"
+rust-version = "1.85"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "system_fonts"] }
+egui = "0.38"
+image = { version = "0.25", default-features = false, features = ["png"] }
+muda = { version = "0.22", default-features = false }
+raw-window-handle = "0.6"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process", "fs"] }
+tray-icon = { version = "0.28", default-features = false }
+url = "2"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
