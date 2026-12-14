@@ -3,10 +3,10 @@
     Removes the native opencode-keepr install.
 .DESCRIPTION
     Stops the background workers, removes the sign-in tasks, removes the
-    opencode-keepr command shims and PATH entry, asks OpenCode Desktop to drop
-    the wordmark/limit patch, then deletes the data folder. Use -KeepData to
-    keep the settings and logs as well, or -KeepDesktopLook to leave the
-    Desktop patch in place.
+    opencode-keepr command shims, PATH entry, shortcuts and the Apps &
+    features entry, asks OpenCode Desktop to drop the wordmark/limit patch,
+    then deletes the data folder. Use -KeepData to keep the settings and logs
+    as well, or -KeepDesktopLook to leave the Desktop patch in place.
 #>
 [CmdletBinding()]
 param(
@@ -93,6 +93,16 @@ if ($UserPath) {
     }) -join ";"
     Ok "user PATH cleaned"
 }
+
+# ---------------------------------------------------------------- Shortcuts & uninstall entry
+$StartMenuShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\opencode-keepr.lnk"
+$DesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "opencode-keepr.lnk"
+foreach ($shortcut in @($StartMenuShortcut, $DesktopShortcut)) {
+    Remove-Item -Path $shortcut -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\opencode-keepr" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path (Join-Path $InstallDir "uninstall.ps1") -Force -ErrorAction SilentlyContinue
+Ok "shortcuts and uninstall entry removed"
 
 # ---------------------------------------------------------------- Delete install
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "opencode-keepr" -ErrorAction SilentlyContinue

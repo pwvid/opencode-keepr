@@ -527,7 +527,7 @@ fn diagnostics_text() -> String {
     out.push_str(&tail(&paths::Paths::keeper_log(), 60));
     out.push_str("\n--- last guard lines ---\n");
     out.push_str(&tail(&paths::Paths::guard_log(), 80));
-    out
+    redact_secrets(&out)
 }
 
 fn utc_date() -> String {
@@ -553,6 +553,182 @@ fn tail(path: &Path, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     let start = all.len().saturating_sub(lines);
     all[start..].join("\n") + "\n"
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_secret_key(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("apikey") || lower.contains("api_key") || lower.contains("api-key") {
+        return true;
+    }
+    lower.split(['_', '-']).any(|seg| {
+        matches!(
+            seg,
+            "token"
+                | "password"
+                | "passwd"
+                | "secret"
+                | "credential"
+                | "credentials"
+                | "authorization"
+                | "cookie"
+        )
+    })
+}
+
+/// Replace credentials that may leak into log tails or check details:
+/// URL userinfo (`scheme://user:pass@host`), `key=value` secrets, and
+/// `Bearer`/`Basic` auth values. The real log files are not touched.
+fn redact_secrets(text: &str) -> String {
+    let mut out = redact_url_userinfo(text);
+    out = redact_bearer(&out);
+    redact_key_values(&out)
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("://") {
+            let seg_start = i + 3;
+            let mut j = seg_start;
+            while j < bytes.len()
+                && !matches!(
+                    bytes[j],
+                    b'/' | b' ' | b'\t' | b'"' | b'\'' | b'<' | b'>' | b'\n' | b'\r'
+                )
+            {
+                j += 1;
+            }
+            let segment = &text[seg_start..j];
+            match segment.rfind('@') {
+                Some(at) if segment[..at].contains(':') => {
+                    out.push_str("://***");
+                    out.push_str(&segment[at..]);
+                }
+                _ => out.push_str(&text[i..j]),
+            }
+            i = j;
+        } else {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+fn redact_bearer(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &lower[i..];
+        let word_len = if rest.starts_with("bearer ") {
+            Some(7)
+        } else if rest.starts_with("basic ") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(word_len) = word_len {
+            out.push_str(&text[i..i + word_len]);
+            let mut j = i + word_len;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            out.push_str(&text[i + word_len..j]);
+            let value_start = j;
+            while j < bytes.len()
+                && !matches!(
+                    bytes[j],
+                    b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'\n' | b'\r'
+                )
+            {
+                j += 1;
+            }
+            if j > value_start {
+                out.push_str("***");
+            }
+            i = j;
+        } else {
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+fn redact_key_values(text: &str) -> String {
+    let mut out = text.lines().map(redact_line).collect::<Vec<_>>().join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn redact_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_token_byte(bytes[i]) {
+            let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&line[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_token_byte(bytes[i]) {
+            i += 1;
+        }
+        let token = &line[start..i];
+        // Look ahead for `=` or `:` (allowing one quote pair, JSON style).
+        let mut j = i;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            j += 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+        }
+        if !is_secret_key(token) || j >= bytes.len() || (bytes[j] != b'=' && bytes[j] != b':') {
+            out.push_str(token);
+            continue;
+        }
+        out.push_str(&line[start..=j]);
+        let mut k = j + 1;
+        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+            k += 1;
+        }
+        out.push_str(&line[j + 1..k]);
+        if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+            out.push_str(&line[k..k + 1]);
+            k += 1;
+        }
+        let value_start = k;
+        while k < bytes.len()
+            && !matches!(
+                bytes[k],
+                b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b']' | b'}' | b')'
+            )
+        {
+            k += 1;
+        }
+        if k > value_start {
+            out.push_str("***");
+        }
+        i = k;
+    }
+    out
 }
 
 /// Run `setup` work off the UI thread and report back through a channel.
@@ -595,5 +771,28 @@ mod tests {
         let text = diagnostics_text();
         assert!(text.contains("127.0.0.1:"));
         assert!(text.contains("opencode-keepr"));
+    }
+
+    #[test]
+    fn diagnostics_redact_secrets() {
+        let redacted = redact_secrets("proxy http://user:hunter2@127.0.0.1:41987 done");
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+        assert!(
+            redacted.contains("http://***@127.0.0.1:41987"),
+            "{redacted}"
+        );
+
+        let redacted = redact_secrets("api_key=abc123 rest");
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(redacted.contains("api_key=***"), "{redacted}");
+
+        let redacted = redact_secrets("Authorization: Bearer xyz789");
+        assert!(!redacted.contains("xyz789"), "{redacted}");
+
+        let redacted = redact_secrets("password: hunter2");
+        assert!(!redacted.contains("hunter2"), "{redacted}");
+
+        let clean = redact_secrets("keyboard_layout=abc monkey=banana");
+        assert_eq!(clean, "keyboard_layout=abc monkey=banana");
     }
 }

@@ -46,6 +46,153 @@ pub fn work_stats() -> WorkStats {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TokenStats {
+    pub total: i64,
+    pub today: i64,
+}
+
+/// Token usage (input + output + reasoning; cache excluded) from OpenCode's
+/// database. Defensive about schema changes: newer builds keep per-session
+/// totals in `session_v2`, older ones only have per-message rows.
+pub fn token_stats() -> TokenStats {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return TokenStats::default();
+    };
+    stats_conn(&conn, today_start_unix())
+}
+
+/// All-time token total only (cheap: one aggregate over per-session rows).
+pub fn token_total() -> i64 {
+    let db = Paths::opencode_db();
+    let Some(conn) = open_read(&db) else {
+        return 0;
+    };
+    total_tokens_conn(&conn)
+}
+
+fn stats_conn(conn: &Connection, today_start: i64) -> TokenStats {
+    TokenStats {
+        total: total_tokens_conn(conn),
+        today: today_tokens_conn(conn, today_start),
+    }
+}
+
+fn total_tokens_conn(conn: &Connection) -> i64 {
+    for table in ["session_v2", "session"] {
+        let sql = format!(
+            "SELECT COALESCE(SUM(COALESCE(tokens_input,0) + COALESCE(tokens_output,0) \
+             + COALESCE(tokens_reasoning,0)),0) FROM {table}"
+        );
+        if let Ok(total) = conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
+            return total;
+        }
+    }
+    sum_message_tokens(conn, None).unwrap_or(0)
+}
+
+fn today_tokens_conn(conn: &Connection, today_start: i64) -> i64 {
+    for table in ["session_message", "message"] {
+        if let Some(total) = sum_message_tokens(conn, Some((table, today_start))) {
+            return total;
+        }
+    }
+    0
+}
+
+/// Sum input+output+reasoning over message rows. `window` filters by
+/// `time_created` (seconds or milliseconds, normalized in SQL). Returns
+/// None when the table or columns do not exist in this schema.
+fn sum_message_tokens(conn: &Connection, window: Option<(&str, i64)>) -> Option<i64> {
+    let (sql, start) = match window {
+        Some((table, start)) => (
+            format!(
+                "SELECT data FROM {table} WHERE CASE WHEN time_created > 100000000000 \
+                 THEN time_created / 1000 ELSE time_created END >= ?1"
+            ),
+            Some(start),
+        ),
+        None => ("SELECT data FROM message".to_string(), None),
+    };
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let mut rows = match start {
+        Some(start) => stmt.query(params![start]).ok()?,
+        None => stmt.query([]).ok()?,
+    };
+    let mut total = 0i64;
+    while let Some(row) = rows.next().ok().flatten() {
+        if let Ok(Some(data)) = row.get::<_, Option<String>>(0) {
+            total += message_tokens(&data);
+        }
+    }
+    Some(total)
+}
+
+fn message_tokens(data: &str) -> i64 {
+    let Ok(Json::Object(map)) = serde_json::from_str::<Json>(data) else {
+        return 0;
+    };
+    let Some(tokens) = map.get("tokens").and_then(Json::as_object) else {
+        return 0;
+    };
+    ["input", "output", "reasoning"]
+        .iter()
+        .filter_map(|key| tokens.get(*key).and_then(Json::as_i64))
+        .sum()
+}
+
+/// Start of the local day containing now, as a Unix timestamp in seconds.
+fn today_start_unix() -> i64 {
+    let now = paths::unix_now() as i64;
+    let local = now + local_offset_seconds(now);
+    local - local.rem_euclid(86_400)
+}
+
+#[cfg(windows)]
+fn local_offset_seconds(at: i64) -> i64 {
+    const UNIX_TO_FILETIME: i64 = 11_644_473_600;
+    let ticks = at
+        .saturating_add(UNIX_TO_FILETIME)
+        .saturating_mul(10_000_000);
+    let filetime = windows::Win32::Foundation::FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = windows::Win32::Foundation::SYSTEMTIME::default();
+    let mut local = windows::Win32::Foundation::SYSTEMTIME::default();
+    let converted = unsafe {
+        windows::Win32::System::Time::FileTimeToSystemTime(&filetime, &mut utc).is_ok()
+            && windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime(None, &utc, &mut local)
+                .is_ok()
+    };
+    if !converted {
+        return 0;
+    }
+    let days = days_from_civil(local.wYear as i64, local.wMonth as u32, local.wDay as u32);
+    let naive = days * 86_400
+        + local.wHour as i64 * 3600
+        + local.wMinute as i64 * 60
+        + local.wSecond as i64;
+    naive - at
+}
+
+#[cfg(not(windows))]
+fn local_offset_seconds(_at: i64) -> i64 {
+    0
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn open_read(path: &Path) -> Option<Connection> {
     if !path.is_file() {
         return None;
@@ -393,5 +540,27 @@ mod tests {
         println!("archived: {:?}", archived_chats(&sids));
         println!("stale: {:?}", stale_chats(&sids, paths::unix_now()));
         println!("directory: {}", session_directory(&sids[0]));
+    }
+
+    #[test]
+    fn token_stats_sum_sessions_and_today_messages() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, tokens_input INTEGER, tokens_output INTEGER, \
+             tokens_reasoning INTEGER, tokens_cache_read INTEGER);
+             INSERT INTO session_v2 VALUES ('a', 100, 50, 10, 999999), ('b', 200, 25, 0, 5);
+             CREATE TABLE session_message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session_message VALUES
+               ('m1','a', 1700000000000, '{\"tokens\":{\"input\":10,\"output\":5,\"reasoning\":2,\"cache\":{\"read\":777}}}'),
+               ('m2','a', 1800000000000, '{\"tokens\":{\"input\":100,\"output\":50,\"reasoning\":0}}'),
+               ('m3','b', 1800000000000, '{\"content\":[]}');",
+        )
+        .unwrap();
+        let stats = stats_conn(&conn, 1_750_000_000);
+        // Cache counts are excluded everywhere.
+        assert_eq!(stats.total, 385);
+        assert_eq!(stats.today, 150);
+        assert_eq!(message_tokens("not json"), 0);
+        assert_eq!(message_tokens("{\"tokens\":{\"input\":7}}"), 7);
     }
 }

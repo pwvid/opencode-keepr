@@ -810,6 +810,22 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
             paths::unix_now().to_string(),
         );
         state.last_ok_hop = paths::unix_now() as f64;
+        // Credit the tokens used through the previous address to it.
+        let total_tokens = opencode_db::token_total();
+        if state.token_total_at_last_hop == 0 {
+            state.token_total_at_last_hop = total_tokens;
+        } else if total_tokens > state.token_total_at_last_hop {
+            let delta = total_tokens - state.token_total_at_last_hop;
+            if !state.token_ip.is_empty() {
+                *state
+                    .tokens_by_ip
+                    .entry(state.token_ip.clone())
+                    .or_insert(0) += delta;
+            }
+            state.token_total_at_last_hop = total_tokens;
+        }
+        state.token_ip = egress::normalize_v6_64(&new_v6);
+        state.save();
         dispatch_auto_resume(state);
     } else if same_address {
         // Don't send "continue" to the same limited IP: that is exactly the

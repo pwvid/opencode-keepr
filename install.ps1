@@ -195,6 +195,55 @@ if (-not $NoTasks) {
     }
 }
 
+# ---------------------------------------------------------------- Shortcuts & uninstall entry
+try {
+    Copy-Item -Path (Join-Path $Root "uninstall.ps1") -Destination (Join-Path $InstallDir "uninstall.ps1") -Force
+} catch {
+    Warn "couldn't copy uninstall.ps1: $_"
+}
+
+$Shell = $null
+try { $Shell = New-Object -ComObject WScript.Shell } catch {}
+function New-AppShortcut([string]$Path, [string]$Target) {
+    if ($Shell) {
+        $shortcut = $Shell.CreateShortcut($Path)
+        $shortcut.TargetPath = $Target
+        $shortcut.WorkingDirectory = $BinDest
+        $shortcut.IconLocation = "$ExeDest,0"
+        $shortcut.Description = "opencode-keepr"
+        $shortcut.Save()
+    }
+}
+foreach ($dir in @(
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+    [Environment]::GetFolderPath('Desktop')
+)) {
+    try {
+        New-AppShortcut -Path (Join-Path $dir "opencode-keepr.lnk") -Target $ExeDest
+    } catch {
+        Warn "couldn't create shortcut in $dir`: $_"
+    }
+}
+if ($Shell) { Ok "shortcuts created (Start Menu, Desktop)" }
+
+try {
+    $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\opencode-keepr"
+    New-Item -Path $uninstallKey -Force | Out-Null
+    $version = (Get-Item $ExeDest).VersionInfo.FileVersion
+    if (-not $version) { $version = "" }
+    New-ItemProperty -Path $uninstallKey -Name DisplayName -Value "opencode-keepr" -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name DisplayVersion -Value $version -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name Publisher -Value "pwvid" -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name InstallLocation -Value $InstallDir -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name DisplayIcon -Value "$ExeDest,0" -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name UninstallString -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`"" -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
+    New-ItemProperty -Path $uninstallKey -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
+    Ok "uninstall entry registered (Apps & features)"
+} catch {
+    Warn "couldn't register the uninstall entry: $_"
+}
+
 # ---------------------------------------------------------------- Doctor
 & $ExeDest --doctor
 

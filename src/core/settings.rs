@@ -23,6 +23,9 @@ pub mod keys {
     pub const AUTO_TOR: &str = "auto_tor";
     pub const NEW_CHAT_ON_LIMIT: &str = "new_chat_on_limit";
     pub const LANGUAGE: &str = "language";
+    /// Optional `provider/model` to continue a stuck chat on once when no
+    /// fresh WARP address can be found. Empty means off.
+    pub const FALLBACK_MODEL: &str = "fallback_model";
 }
 
 pub fn defaults() -> BTreeMap<&'static str, Value> {
@@ -39,6 +42,7 @@ pub fn defaults() -> BTreeMap<&'static str, Value> {
     map.insert(keys::AUTO_TOR, Value::Bool(true));
     map.insert(keys::NEW_CHAT_ON_LIMIT, Value::Bool(true));
     map.insert(keys::LANGUAGE, Value::String("auto".into()));
+    map.insert(keys::FALLBACK_MODEL, Value::String(String::new()));
     map
 }
 

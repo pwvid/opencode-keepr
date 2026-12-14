@@ -42,7 +42,7 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("opencode-keepr")
             .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([880.0, 560.0])
+            .with_min_inner_size([800.0, 520.0])
             .with_icon(icon),
         centered: true,
         ..Default::default()
@@ -139,6 +139,7 @@ struct KeeprApp {
     log_text: String,
     log_refreshed: Instant,
     hop_running: bool,
+    setup_running: bool,
     last_ip: Option<String>,
     checks: Vec<setup::Check>,
     checks_at: Option<Instant>,
@@ -198,6 +199,7 @@ impl KeeprApp {
             log_text: String::new(),
             log_refreshed: Instant::now(),
             hop_running: false,
+            setup_running: false,
             last_ip: None,
             checks: Vec::new(),
             checks_at: None,
@@ -242,6 +244,10 @@ impl KeeprApp {
                     ..
                 }) => show_window(ctx),
                 UiEvent::Tray(_) => {}
+                UiEvent::SetupDone(text) => {
+                    self.setup_running = false;
+                    self.notice(text);
+                }
                 UiEvent::Notice(text) => self.notice(text),
                 UiEvent::Diagnostics(text) => {
                     ctx.copy_text(text);
@@ -360,6 +366,10 @@ impl KeeprApp {
             self.notice("Turn on opencode-keepr before changing IP.");
             return;
         }
+        if self.setup_running {
+            self.notice("Wait for Install / Repair to finish first.");
+            return;
+        }
         if self.hop_running {
             self.notice("Another IP change or setup action is already running.");
             return;
@@ -453,6 +463,10 @@ impl KeeprApp {
     }
 
     fn launch_desktop(&mut self) {
+        if self.setup_running || self.hop_running {
+            self.notice("Wait for the current action to finish first.");
+            return;
+        }
         let protected = !self.snapshot.off;
         self.notice(if protected {
             "Opening OpenCode Desktop through WARP…"
@@ -462,12 +476,20 @@ impl KeeprApp {
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let text = match opencode::launch_desktop() {
-                Ok(()) if protected => {
-                    "OpenCode Desktop is opening. It was started with the local proxy.".to_string()
+            let text = if let Err(err) = desktop_brand::validate_install() {
+                err
+            } else if protected && warp::find_warp_cli().is_none() {
+                "Cloudflare WARP isn't installed (warp-cli.exe not found), so Desktop was not opened protected."
+                    .to_string()
+            } else {
+                match opencode::launch_desktop() {
+                    Ok(()) if protected => {
+                        "OpenCode Desktop is opening. It was started with the local proxy."
+                            .to_string()
+                    }
+                    Ok(()) => "OpenCode Desktop is opening on your normal connection.".to_string(),
+                    Err(err) => err,
                 }
-                Ok(()) => "OpenCode Desktop is opening on your normal connection.".to_string(),
-                Err(err) => err,
             };
             let _ = tx.send(UiEvent::Notice(text));
             ctx.request_repaint();
@@ -475,6 +497,10 @@ impl KeeprApp {
     }
 
     fn launch_cli(&mut self) {
+        if self.setup_running || self.hop_running {
+            self.notice("Wait for the current action to finish first.");
+            return;
+        }
         self.notice("Opening a terminal with OpenCode through the shim…");
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
@@ -486,6 +512,13 @@ impl KeeprApp {
             let _ = tx.send(UiEvent::Notice(text));
             ctx.request_repaint();
         });
+    }
+
+    fn forget_spent(&mut self) {
+        let mut state = GuardState::load();
+        state.forget_spent();
+        state.save();
+        self.notice("Spent addresses forgotten. The guard may try them again.");
     }
 
     fn set_auto_continue(&mut self, on: bool) {
@@ -602,6 +635,11 @@ impl KeeprApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Install / Repair").clicked() {
+                    if self.setup_running {
+                        self.notice("Install / Repair is already running.");
+                        return;
+                    }
+                    self.setup_running = true;
                     self.notice("Installing and repairing this copy…");
                     let tx = self.events_tx.clone();
                     let ctx = self.ctx.clone();
@@ -610,7 +648,7 @@ impl KeeprApp {
                             Ok(note) => note,
                             Err(err) => format!("Install / Repair failed: {err}"),
                         };
-                        let _ = tx.send(UiEvent::Notice(text));
+                        let _ = tx.send(UiEvent::SetupDone(text));
                         ctx.request_repaint();
                     });
                     self.checks_at = None;
@@ -825,76 +863,61 @@ impl KeeprApp {
     }
 
     fn rail(&mut self, ui: &mut egui::Ui) {
-        let height = ui.available_height();
-        let frame = egui::Frame::NONE
-            .fill(PANEL)
-            .inner_margin(Margin {
-                left: 20,
-                right: 16,
-                top: 22,
-                bottom: 18,
-            })
-            .show(ui, |ui| {
-                ui.set_width(172.0);
-                ui.set_min_height((height - 40.0).max(320.0));
+        // `ui` is the left Panel's content Ui: fixed width, full height,
+        // top-down. The Panel frame supplies the fill, margins and border.
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new("opencode-").size(18.0).color(TEXT));
+                ui.label(RichText::new("keepr").size(18.0).color(ACCENT));
+            });
+            ui.label(
+                RichText::new(format!("v{VERSION} · native"))
+                    .size(10.0)
+                    .color(DIM),
+            );
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new("opencode-").size(18.0).color(TEXT));
-                    ui.label(RichText::new("keepr").size(18.0).color(ACCENT));
-                });
-                ui.label(
-                    RichText::new(format!("v{VERSION} · native"))
-                        .size(10.0)
-                        .color(DIM),
-                );
-
-                ui.add_space(26.0);
-                for tab in Tab::ALL {
-                    if nav_item(ui, tab.label(), self.tab == tab).clicked() {
-                        self.tab = tab;
-                        if tab == Tab::Logs {
-                            self.reload_log();
-                        }
-                        if matches!(tab, Tab::Setup | Tab::Troubleshoot) {
-                            self.refresh_checks(false);
-                        }
+            ui.add_space(26.0);
+            for tab in Tab::ALL {
+                if nav_item(ui, tab.label(), self.tab == tab).clicked() {
+                    self.tab = tab;
+                    if tab == Tab::Logs {
+                        self.reload_log();
+                    }
+                    if matches!(tab, Tab::Setup | Tab::Troubleshoot) {
+                        self.refresh_checks(false);
                     }
                 }
+            }
 
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(2.0);
-                    let off = self.snapshot.off;
-                    let label = if off {
-                        "Turn protection on"
-                    } else {
-                        "Turn protection off"
-                    };
-                    let response = if off {
-                        primary_button_sized(ui, label, ui.available_width())
-                    } else {
-                        secondary_button_sized(ui, label, ui.available_width())
-                    };
-                    if response.clicked() {
-                        self.set_protection(off);
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let (color, text) = self.overall();
-                        status_dot(ui, color, 7.0);
-                        ui.label(RichText::new(text).size(11.5).color(TEXT));
-                    });
-                    ui.label(RichText::new("PROTECTION").size(9.5).color(DIM));
-                });
+            // Pin the status block and power button to the bottom with an
+            // explicit spacer. A bottom-up layout here collapses to the
+            // width of its widest child in this frame, which squeezes the
+            // button label to one character per line.
+            let block_height = 104.0;
+            ui.add_space((ui.available_height() - block_height).max(0.0));
+            ui.label(RichText::new("PROTECTION").size(9.5).color(DIM));
+            ui.horizontal(|ui| {
+                let (color, text) = self.overall();
+                status_dot(ui, color, 7.0);
+                ui.label(RichText::new(text).size(11.5).color(TEXT));
             });
-        let rect = frame.response.rect;
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.right(), rect.top()),
-                egui::pos2(rect.right(), rect.bottom()),
-            ],
-            Stroke::new(1.0, BORDER),
-        );
+            ui.add_space(10.0);
+            let off = self.snapshot.off;
+            let label = if off {
+                "Turn protection on"
+            } else {
+                "Turn protection off"
+            };
+            let response = if off {
+                primary_button_sized(ui, label, ui.available_width())
+            } else {
+                secondary_button_sized(ui, label, ui.available_width())
+            };
+            if response.clicked() {
+                self.set_protection(off);
+            }
+        });
     }
 
     fn page_header(&self, ui: &mut egui::Ui) {
@@ -939,7 +962,12 @@ impl KeeprApp {
 
             ui.columns(4, |cols| {
                 let hops = self.snapshot.guard.hop_count().to_string();
-                let ip = self.snapshot.warp_v6.clone().unwrap_or_else(|| "—".into());
+                let ip = self
+                    .snapshot
+                    .warp_v6
+                    .clone()
+                    .map(|addr| prefix_or(&addr))
+                    .unwrap_or_else(|| "—".into());
                 let work = format!(
                     "{} projects · {} chats",
                     self.snapshot.projects, self.snapshot.sessions
@@ -949,6 +977,19 @@ impl KeeprApp {
                 metric(&mut cols[2], "New IPs so far", &hops);
                 metric(&mut cols[3], "Your work", &work);
             });
+
+            if self.snapshot.tokens_total > 0 {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Tokens: {} total · {} today",
+                        fmt_tokens(self.snapshot.tokens_total),
+                        fmt_tokens(self.snapshot.tokens_today)
+                    ))
+                    .size(10.5)
+                    .color(DIM),
+                );
+            }
         });
 
         if self.snapshot.stuck_chats > 0 && !self.snapshot.off {
@@ -1016,10 +1057,10 @@ impl KeeprApp {
 
         ui.columns(3, |cols| {
             let width = cols[0].available_width();
-            if primary_button_sized(&mut cols[0], "Launch protected Desktop", width).clicked() {
+            if primary_button_sized(&mut cols[0], "Launch Desktop", width).clicked() {
                 self.launch_desktop();
             }
-            if secondary_button_sized(&mut cols[1], "Launch protected CLI", width).clicked() {
+            if secondary_button_sized(&mut cols[1], "Launch CLI", width).clicked() {
                 self.launch_cli();
             }
             if secondary_button_sized(&mut cols[2], "Get a new IP", width).clicked() {
@@ -1106,7 +1147,12 @@ impl KeeprApp {
                 } else {
                     self.snapshot.warp_mode.clone()
                 };
-                let ip = self.snapshot.warp_v6.clone().unwrap_or_else(|| "—".into());
+                let ip = self
+                    .snapshot
+                    .warp_v6
+                    .clone()
+                    .map(|addr| prefix_or(&addr))
+                    .unwrap_or_else(|| "—".into());
                 metric(&mut cols[0], "WARP status", warp_state);
                 metric(&mut cols[1], "WARP mode", &mode);
                 metric(&mut cols[2], "Egress address", &ip);
@@ -1184,6 +1230,57 @@ impl KeeprApp {
                     .color(MUTED),
                 );
             });
+        });
+
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, "Spent addresses");
+            ui.add_space(8.0);
+            let spent = self.snapshot.spent.clone();
+            let tokens_by_ip = self.snapshot.guard.tokens_by_ip.clone();
+            if spent.is_empty() {
+                ui.label(
+                    RichText::new("No addresses are spent right now.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                let shown = spent.len().min(8);
+                for (prefix, until) in spent.iter().take(shown) {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, AMBER, 6.0);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(prefix).monospace().size(11.5).color(TEXT));
+                        if let Some(tokens) = tokens_by_ip.get(prefix).filter(|n| **n > 0) {
+                            ui.label(
+                                RichText::new(format!("· {} tokens", fmt_tokens(*tokens)))
+                                    .size(11.0)
+                                    .color(DIM),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("resets in {}", fmt_reset_in(*until)))
+                                    .size(11.0)
+                                    .color(DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if spent.len() > shown {
+                    ui.label(
+                        RichText::new(format!("+{} more", spent.len() - shown))
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                }
+                ui.add_space(8.0);
+                if secondary_button(ui, "Forget spent addresses").clicked() {
+                    self.forget_spent();
+                }
+            }
         });
 
         ui.add_space(12.0);
@@ -1538,17 +1635,37 @@ impl eframe::App for KeeprApp {
         ui.painter()
             .rect_filled(ui.max_rect(), CornerRadius::ZERO, BG);
 
-        ui.horizontal(|ui| {
-            self.rail(ui);
-            egui::Frame::NONE
-                .inner_margin(Margin {
-                    left: 28,
-                    right: 28,
-                    top: 20,
-                    bottom: 14,
-                })
-                .show(ui, |ui| {
-                    ui.set_min_width(600.0);
+        // Panels get bounded rectangles from the window itself. A Frame
+        // inside a horizontal layout instead sizes to its content, which
+        // starves the ScrollArea of height and clips the top of every page.
+        egui::Panel::left("opencode-keepr-rail")
+            .resizable(false)
+            .exact_size(208.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 16,
+                        top: 22,
+                        bottom: 18,
+                    }),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                self.rail(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin {
+                left: 28,
+                right: 28,
+                top: 20,
+                bottom: 14,
+            }))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
                     self.page_header(ui);
                     ui.add_space(12.0);
                     hairline(ui);
@@ -1569,7 +1686,7 @@ impl eframe::App for KeeprApp {
                             self.footer(ui);
                         });
                 });
-        });
+            });
 
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -1579,6 +1696,32 @@ fn show_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn fmt_reset_in(until: f64) -> String {
+    let secs = (until - paths::unix_now() as f64).max(0.0) as i64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        "<1m".into()
+    }
+}
+
+fn fmt_tokens(n: i64) -> String {
+    let n = n.max(0);
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else if n < 1_000_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    }
 }
 
 fn prefix_or(addr: &str) -> String {
@@ -1730,7 +1873,7 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::same(20))
-        .show(ui, add)
+        .show(ui, |ui| ui.vertical(|ui| add(ui)).inner)
         .inner
 }
 

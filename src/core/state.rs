@@ -37,6 +37,17 @@ pub struct GuardState {
     pub wait_back_hop: f64,
     pub pace_logged: f64,
     pub burnt_until: BTreeMap<String, f64>,
+    /// Sessions already continued once on the fallback model during the
+    /// current stuck episode (session id -> unix time of the attempt).
+    pub fallback_tried: BTreeMap<String, f64>,
+    /// Consecutive failed rotations in the current stuck episode.
+    pub fallback_streak: i64,
+    /// Estimated tokens used through each /64 prefix, credited at hop time.
+    pub tokens_by_ip: BTreeMap<String, i64>,
+    /// Total token count when the last hop attribution ran.
+    pub token_total_at_last_hop: i64,
+    /// Prefix that token deltas are currently credited to.
+    pub token_ip: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -98,6 +109,11 @@ impl GuardState {
 
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Forget every spent address so the guard may try them again.
+    pub fn forget_spent(&mut self) {
+        self.burnt_until.clear();
     }
 }
 

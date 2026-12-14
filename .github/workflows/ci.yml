@@ -19,6 +19,24 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($f in 'install.ps1', 'uninstall.ps1') {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f).Path, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              $errors | ForEach-Object { Write-Host "${f}: $($_.Message)" }
+            } else {
+              Write-Host "${f}: OK"
+            }
+          }
+          if ($failed) { exit 1 }
+
       - name: Format
         run: cargo fmt --all -- --check
 

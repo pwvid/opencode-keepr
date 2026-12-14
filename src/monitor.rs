@@ -39,6 +39,10 @@ pub struct Snapshot {
     pub sessions: i64,
     pub projects: i64,
     pub auto_continue: bool,
+    /// Spent /64 prefixes still blocked, soonest reset first: (prefix, until).
+    pub spent: Vec<(String, f64)>,
+    pub tokens_total: i64,
+    pub tokens_today: i64,
 }
 
 impl Default for Snapshot {
@@ -60,6 +64,9 @@ impl Default for Snapshot {
             sessions: 0,
             projects: 0,
             auto_continue: true,
+            spent: Vec::new(),
+            tokens_total: 0,
+            tokens_today: 0,
         }
     }
 }
@@ -110,6 +117,9 @@ struct WarpCache {
     failed_continues: usize,
     sessions: i64,
     projects: i64,
+    tokens_total: i64,
+    tokens_today: i64,
+    token_stamp: Option<(u64, u64)>,
 }
 
 fn collect(cache: &mut WarpCache) -> Snapshot {
@@ -160,6 +170,17 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
         let stats = crate::core::opencode_db::work_stats();
         cache.sessions = stats.sessions;
         cache.projects = stats.projects;
+        let db = Paths::opencode_db();
+        let stamp = (
+            paths::modified(&db),
+            std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0),
+        );
+        if cache.token_stamp != Some(stamp) {
+            let tokens = crate::core::opencode_db::token_stats();
+            cache.tokens_total = tokens.total;
+            cache.tokens_today = tokens.today;
+            cache.token_stamp = Some(stamp);
+        }
         let failed = if crate::core::auto_resume::is_enabled() {
             crate::core::auto_resume::failed_resumes(15.0 * 60.0)
         } else {
@@ -192,9 +213,19 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
     let keeper_age = paths::heartbeat_age(&Paths::keeper_heartbeat());
     let guard_age = paths::heartbeat_age(&Paths::guard_heartbeat());
 
+    let guard = GuardState::load();
+    let now_unix = paths::unix_now() as f64;
+    let mut spent: Vec<(String, f64)> = guard
+        .burnt_until
+        .iter()
+        .filter(|(_, until)| **until > now_unix)
+        .map(|(prefix, until)| (prefix.clone(), *until))
+        .collect();
+    spent.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
     Snapshot {
         settings: Settings::load(),
-        guard: GuardState::load(),
+        guard,
         keeper_alive: keeper_age.map(|age| age <= KEEPER_FRESH).unwrap_or(false),
         guard_alive: guard_age.map(|age| age <= GUARD_FRESH).unwrap_or(false),
         off: Paths::off_file().is_file(),
@@ -209,5 +240,8 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
         sessions: cache.sessions,
         projects: cache.projects,
         auto_continue: crate::core::auto_resume::is_enabled(),
+        spent,
+        tokens_total: cache.tokens_total,
+        tokens_today: cache.tokens_today,
     }
 }

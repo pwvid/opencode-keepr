@@ -120,6 +120,21 @@ pub fn desktop_dir() -> Option<PathBuf> {
     })
 }
 
+/// Check that this Desktop install can be read before launching it, so a
+/// half-swapped or damaged install fails here with a clear message instead
+/// of a cryptic startup error inside OpenCode.
+pub fn validate_install() -> Result<(), String> {
+    let Some(dir) = desktop_dir() else {
+        return Err("OpenCode Desktop was not found on this computer.".into());
+    };
+    let asar = dir.join("resources").join("app.asar");
+    inspect(&asar).map(|_| ()).map_err(|err| {
+        format!(
+            "OpenCode Desktop files look damaged ({err}). Reinstall OpenCode Desktop, then try again."
+        )
+    })
+}
+
 #[derive(Debug)]
 struct Inspect {
     wordmark: bool,
