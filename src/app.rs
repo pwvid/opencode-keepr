@@ -779,7 +779,7 @@ impl KeeprApp {
                 .size(12.0)
                 .color(MUTED),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Install / Repair").clicked() {
                     if update::is_updating() {
@@ -827,7 +827,7 @@ impl KeeprApp {
             );
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Health");
@@ -840,7 +840,7 @@ impl KeeprApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Start OpenCode");
@@ -890,7 +890,7 @@ impl KeeprApp {
                 .size(12.0)
                 .color(MUTED),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Fix everything").clicked() {
                     self.run_fix_all();
@@ -907,7 +907,7 @@ impl KeeprApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Checks");
@@ -1074,8 +1074,8 @@ impl KeeprApp {
     fn page_header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(self.tab.label()).size(23.0).color(TEXT));
-                ui.label(RichText::new(self.tab.subtitle()).size(11.5).color(MUTED));
+                ui.label(RichText::new(self.tab.label()).size(22.0).color(TEXT));
+                ui.label(RichText::new(self.tab.subtitle()).size(12.0).color(MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (color, text) = self.overall();
@@ -1099,7 +1099,7 @@ impl KeeprApp {
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                status_dot(ui, dot, 9.0);
+                status_dot(ui, dot, 11.0);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(title).size(22.0).color(TEXT));
@@ -1109,7 +1109,7 @@ impl KeeprApp {
 
             ui.add_space(16.0);
             hairline(ui);
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
             ui.columns(4, |cols| {
                 let hops = self.snapshot.guard.hop_count().to_string();
@@ -1130,7 +1130,7 @@ impl KeeprApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Token usage");
@@ -1152,14 +1152,26 @@ impl KeeprApp {
                 }
             };
             ui.columns(3, |cols| {
-                metric(&mut cols[0], "Total tokens", &show(total));
-                metric(&mut cols[1], "Today", &show(today));
+                metric(&mut cols[0], "Total tokens", &show(total.tokens()));
+                metric(&mut cols[1], "Today", &show(today.tokens()));
                 metric(&mut cols[2], "On this IP", &show(this_ip));
             });
+            ui.add_space(10.0);
+            hairline(ui);
+            ui.add_space(10.0);
+            ui.columns(4, |cols| {
+                cols[0].label(RichText::new("").size(10.0).color(DIM));
+                cols[1].label(RichText::new("INPUT").size(10.0).color(DIM));
+                cols[2].label(RichText::new("OUTPUT").size(10.0).color(DIM));
+                cols[3].label(RichText::new("CACHE").size(10.0).color(DIM));
+            });
             ui.add_space(6.0);
+            breakdown_row(ui, "Today", &today);
+            breakdown_row(ui, "All time", &total);
+            ui.add_space(2.0);
             ui.label(
                 RichText::new(
-                    "Input + output + reasoning from OpenCode's database. Cache excluded.",
+                    "Reasoning is counted in Input · Cache = read + write, shown separately.",
                 )
                 .size(10.5)
                 .color(DIM),
@@ -1168,7 +1180,7 @@ impl KeeprApp {
 
         if self.snapshot.stuck_chats > 0 && !self.snapshot.off {
             let stuck = self.snapshot.stuck_chats;
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     status_dot(ui, AMBER, 6.0);
@@ -1192,7 +1204,7 @@ impl KeeprApp {
 
         if self.snapshot.failed_continues > 0 && !self.snapshot.off {
             let failed = self.snapshot.failed_continues;
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     status_dot(ui, AMBER, 6.0);
@@ -1214,7 +1226,7 @@ impl KeeprApp {
             });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         ui.horizontal(|ui| {
             let auto = if self.snapshot.auto_continue {
@@ -1227,7 +1239,7 @@ impl KeeprApp {
             chip(ui, &self.connection_label(), self.snapshot.warp_connected);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         ui.columns(3, |cols| {
             let width = cols[0].available_width();
@@ -1242,7 +1254,7 @@ impl KeeprApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Protection");
@@ -1259,6 +1271,9 @@ impl KeeprApp {
                     "Not running"
                 },
             );
+            ui.add_space(6.0);
+            hairline(ui);
+            ui.add_space(6.0);
             worker_row(
                 ui,
                 "Auto-rotate on limit",
@@ -1306,7 +1321,7 @@ impl KeeprApp {
 
             ui.add_space(14.0);
             hairline(ui);
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
             ui.columns(3, |cols| {
                 let warp_state = if self.snapshot.warp_connected {
@@ -1334,7 +1349,7 @@ impl KeeprApp {
 
             ui.add_space(14.0);
             hairline(ui);
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Scope").size(12.0).color(MUTED));
@@ -1364,7 +1379,7 @@ impl KeeprApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Local proxy");
@@ -1406,7 +1421,7 @@ impl KeeprApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Spent addresses");
@@ -1457,7 +1472,7 @@ impl KeeprApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "Auto-continue");
@@ -1494,7 +1509,7 @@ impl KeeprApp {
                 );
             });
 
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             hairline(ui);
             ui.add_space(10.0);
             ui.label(
@@ -1542,7 +1557,7 @@ impl KeeprApp {
             );
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         ui.horizontal(|ui| {
             if secondary_button(ui, "Reconnect WARP").clicked() {
@@ -1676,7 +1691,7 @@ impl KeeprApp {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "OpenCode Desktop");
@@ -1731,7 +1746,7 @@ impl KeeprApp {
             });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(16.0);
 
         card(ui, |ui| {
             section_title(ui, "About");
@@ -1756,7 +1771,7 @@ impl KeeprApp {
                     .size(10.5)
                     .color(DIM),
             );
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             hairline(ui);
             ui.add_space(10.0);
             let available_version = self.update_info.as_ref().map(|info| info.version.clone());
@@ -1926,7 +1941,7 @@ impl eframe::App for KeeprApp {
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     self.page_header(ui);
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     hairline(ui);
                     ui.add_space(10.0);
                     self.notice_line(ui);
@@ -1955,6 +1970,20 @@ fn show_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
+fn breakdown_row(ui: &mut egui::Ui, label: &str, b: &crate::core::opencode_db::TokenBreakdown) {
+    ui.columns(4, |cols| {
+        cols[0].label(RichText::new(label.to_uppercase()).size(10.5).color(DIM));
+        cols[1].label(
+            RichText::new(fmt_tokens(b.input + b.reasoning))
+                .size(12.5)
+                .color(TEXT),
+        );
+        cols[2].label(RichText::new(fmt_tokens(b.output)).size(12.5).color(TEXT));
+        cols[3].label(RichText::new(fmt_tokens(b.cache())).size(12.5).color(TEXT));
+    });
+    ui.add_space(6.0);
 }
 
 fn fmt_reset_in(until: f64) -> String {
@@ -2111,7 +2140,7 @@ fn apply_dark_titlebar(cc: &eframe::CreationContext<'_>) {
 
 fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
     if selected {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, PANEL_2);
         ui.painter().rect_filled(
@@ -2130,14 +2159,18 @@ fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     response
 }
 
-fn chip(ui: &mut egui::Ui, text: &str, _on: bool) {
+fn chip(ui: &mut egui::Ui, text: &str, on: bool) {
     egui::Frame::NONE
         .fill(PANEL_2)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::ZERO)
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).color(MUTED));
+            ui.horizontal(|ui| {
+                status_dot(ui, if on { GREEN } else { GRAY }, 6.0);
+                ui.add_space(2.0);
+                ui.label(RichText::new(text).size(10.5).color(MUTED));
+            });
         });
 }
 
@@ -2276,7 +2309,7 @@ fn choice_button(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Respons
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::ZERO)
-            .min_size(vec2(0.0, 28.0)),
+            .min_size(vec2(0.0, 32.0)),
     )
 }
 
@@ -2306,7 +2339,7 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .fill(ACCENT)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::ZERO)
-            .min_size(vec2(0.0, 32.0)),
+            .min_size(vec2(0.0, 36.0)),
     )
 }
 
@@ -2326,7 +2359,7 @@ fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .fill(PANEL_2)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
-            .min_size(vec2(0.0, 32.0)),
+            .min_size(vec2(0.0, 36.0)),
     )
 }
 

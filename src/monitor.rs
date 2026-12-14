@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::core::egress;
+use crate::core::opencode_db::TokenBreakdown;
 use crate::core::paths::{self, Paths};
 use crate::core::settings::Settings;
 use crate::core::state::GuardState;
@@ -41,8 +42,8 @@ pub struct Snapshot {
     pub auto_continue: bool,
     /// Spent /64 prefixes still blocked, soonest reset first: (prefix, until).
     pub spent: Vec<(String, f64)>,
-    pub tokens_total: i64,
-    pub tokens_today: i64,
+    pub tokens_total: TokenBreakdown,
+    pub tokens_today: TokenBreakdown,
 }
 
 impl Default for Snapshot {
@@ -65,8 +66,8 @@ impl Default for Snapshot {
             projects: 0,
             auto_continue: true,
             spent: Vec::new(),
-            tokens_total: 0,
-            tokens_today: 0,
+            tokens_total: TokenBreakdown::default(),
+            tokens_today: TokenBreakdown::default(),
         }
     }
 }
@@ -117,8 +118,8 @@ struct WarpCache {
     failed_continues: usize,
     sessions: i64,
     projects: i64,
-    tokens_total: i64,
-    tokens_today: i64,
+    tokens_total: TokenBreakdown,
+    tokens_today: TokenBreakdown,
     token_stamp: Option<(u64, u64)>,
 }
 

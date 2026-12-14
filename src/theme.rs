@@ -14,7 +14,7 @@ pub const PANEL_2: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
 pub const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
 pub const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf2, 0xf2);
 pub const MUTED: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x8c);
-pub const DIM: Color32 = Color32::from_rgb(0x5c, 0x5c, 0x5c);
+pub const DIM: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 
 /// The only colors in the UI that are not gray.
 pub const GREEN: Color32 = Color32::from_rgb(0x2e, 0xcc, 0x71);

@@ -46,15 +46,43 @@ pub fn work_stats() -> WorkStats {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct TokenStats {
-    pub total: i64,
-    pub today: i64,
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokenBreakdown {
+    pub input: i64,
+    pub output: i64,
+    pub reasoning: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
 }
 
-/// Token usage (input + output + reasoning; cache excluded) from OpenCode's
-/// database. Defensive about schema changes: newer builds keep per-session
-/// totals in `session_v2`, older ones only have per-message rows.
+impl TokenBreakdown {
+    /// Input + output + reasoning (cache excluded).
+    pub fn tokens(&self) -> i64 {
+        self.input + self.output + self.reasoning
+    }
+
+    pub fn cache(&self) -> i64 {
+        self.cache_read + self.cache_write
+    }
+
+    fn add(&mut self, other: &TokenBreakdown) {
+        self.input += other.input;
+        self.output += other.output;
+        self.reasoning += other.reasoning;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TokenStats {
+    pub total: TokenBreakdown,
+    pub today: TokenBreakdown,
+}
+
+/// Token usage from OpenCode's database, broken down by kind. Defensive
+/// about schema changes: newer builds keep per-session totals in
+/// `session_v2`, older ones only have per-message rows.
 pub fn token_stats() -> TokenStats {
     let db = Paths::opencode_db();
     let Some(conn) = open_read(&db) else {
@@ -63,48 +91,76 @@ pub fn token_stats() -> TokenStats {
     stats_conn(&conn, today_start_unix())
 }
 
-/// All-time token total only (cheap: one aggregate over per-session rows).
+/// All-time token total only (input+output+reasoning; cheap: one aggregate
+/// over per-session rows).
 pub fn token_total() -> i64 {
     let db = Paths::opencode_db();
     let Some(conn) = open_read(&db) else {
         return 0;
     };
-    total_tokens_conn(&conn)
+    total_breakdown_conn(&conn).tokens()
 }
 
 fn stats_conn(conn: &Connection, today_start: i64) -> TokenStats {
     TokenStats {
-        total: total_tokens_conn(conn),
-        today: today_tokens_conn(conn, today_start),
+        total: total_breakdown_conn(conn),
+        today: today_breakdown_conn(conn, today_start),
     }
 }
 
-fn total_tokens_conn(conn: &Connection) -> i64 {
+fn total_breakdown_conn(conn: &Connection) -> TokenBreakdown {
     for table in ["session_v2", "session"] {
-        let sql = format!(
-            "SELECT COALESCE(SUM(COALESCE(tokens_input,0) + COALESCE(tokens_output,0) \
-             + COALESCE(tokens_reasoning,0)),0) FROM {table}"
+        // Older builds may not have the cache columns yet; retry without.
+        let five = format!(
+            "SELECT COALESCE(SUM(COALESCE(tokens_input,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_output,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_reasoning,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_cache_read,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_cache_write,0)),0) FROM {table}"
         );
-        if let Ok(total) = conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
-            return total;
+        if let Ok(row) = conn.query_row(&five, [], |row| {
+            Ok(TokenBreakdown {
+                input: row.get(0)?,
+                output: row.get(1)?,
+                reasoning: row.get(2)?,
+                cache_read: row.get(3)?,
+                cache_write: row.get(4)?,
+            })
+        }) {
+            return row;
+        }
+        let three = format!(
+            "SELECT COALESCE(SUM(COALESCE(tokens_input,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_output,0)),0), \
+             COALESCE(SUM(COALESCE(tokens_reasoning,0)),0) FROM {table}"
+        );
+        if let Ok(row) = conn.query_row(&three, [], |row| {
+            Ok(TokenBreakdown {
+                input: row.get(0)?,
+                output: row.get(1)?,
+                reasoning: row.get(2)?,
+                ..TokenBreakdown::default()
+            })
+        }) {
+            return row;
         }
     }
-    sum_message_tokens(conn, None).unwrap_or(0)
+    sum_message_breakdown(conn, None).unwrap_or_default()
 }
 
-fn today_tokens_conn(conn: &Connection, today_start: i64) -> i64 {
+fn today_breakdown_conn(conn: &Connection, today_start: i64) -> TokenBreakdown {
     for table in ["session_message", "message"] {
-        if let Some(total) = sum_message_tokens(conn, Some((table, today_start))) {
+        if let Some(total) = sum_message_breakdown(conn, Some((table, today_start))) {
             return total;
         }
     }
-    0
+    TokenBreakdown::default()
 }
 
-/// Sum input+output+reasoning over message rows. `window` filters by
-/// `time_created` (seconds or milliseconds, normalized in SQL). Returns
-/// None when the table or columns do not exist in this schema.
-fn sum_message_tokens(conn: &Connection, window: Option<(&str, i64)>) -> Option<i64> {
+/// Sum token kinds over message rows. `window` filters by `time_created`
+/// (seconds or milliseconds, normalized in SQL). Returns None when the
+/// table or columns do not exist in this schema.
+fn sum_message_breakdown(conn: &Connection, window: Option<(&str, i64)>) -> Option<TokenBreakdown> {
     let (sql, start) = match window {
         Some((table, start)) => (
             format!(
@@ -120,26 +176,37 @@ fn sum_message_tokens(conn: &Connection, window: Option<(&str, i64)>) -> Option<
         Some(start) => stmt.query(params![start]).ok()?,
         None => stmt.query([]).ok()?,
     };
-    let mut total = 0i64;
+    let mut total = TokenBreakdown::default();
     while let Some(row) = rows.next().ok().flatten() {
         if let Ok(Some(data)) = row.get::<_, Option<String>>(0) {
-            total += message_tokens(&data);
+            total.add(&message_breakdown(&data));
         }
     }
     Some(total)
 }
 
-fn message_tokens(data: &str) -> i64 {
+fn message_breakdown(data: &str) -> TokenBreakdown {
     let Ok(Json::Object(map)) = serde_json::from_str::<Json>(data) else {
-        return 0;
+        return TokenBreakdown::default();
     };
     let Some(tokens) = map.get("tokens").and_then(Json::as_object) else {
-        return 0;
+        return TokenBreakdown::default();
     };
-    ["input", "output", "reasoning"]
-        .iter()
-        .filter_map(|key| tokens.get(*key).and_then(Json::as_i64))
-        .sum()
+    let get = |key: &str| tokens.get(key).and_then(Json::as_i64).unwrap_or(0);
+    let cache = tokens.get("cache").and_then(Json::as_object);
+    TokenBreakdown {
+        input: get("input"),
+        output: get("output"),
+        reasoning: get("reasoning"),
+        cache_read: cache
+            .and_then(|c| c.get("read"))
+            .and_then(Json::as_i64)
+            .unwrap_or(0),
+        cache_write: cache
+            .and_then(|c| c.get("write"))
+            .and_then(Json::as_i64)
+            .unwrap_or(0),
+    }
 }
 
 /// Start of the local day containing now, as a Unix timestamp in seconds.
@@ -547,8 +614,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE session_v2 (id TEXT, tokens_input INTEGER, tokens_output INTEGER, \
-             tokens_reasoning INTEGER, tokens_cache_read INTEGER);
-             INSERT INTO session_v2 VALUES ('a', 100, 50, 10, 999999), ('b', 200, 25, 0, 5);
+             tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER);
+             INSERT INTO session_v2 VALUES ('a', 100, 50, 10, 999999, 0), ('b', 200, 25, 0, 5, 7);
              CREATE TABLE session_message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
              INSERT INTO session_message VALUES
                ('m1','a', 1700000000000, '{\"tokens\":{\"input\":10,\"output\":5,\"reasoning\":2,\"cache\":{\"read\":777}}}'),
@@ -557,10 +624,16 @@ mod tests {
         )
         .unwrap();
         let stats = stats_conn(&conn, 1_750_000_000);
-        // Cache counts are excluded everywhere.
-        assert_eq!(stats.total, 385);
-        assert_eq!(stats.today, 150);
-        assert_eq!(message_tokens("not json"), 0);
-        assert_eq!(message_tokens("{\"tokens\":{\"input\":7}}"), 7);
+        // Cache counts are excluded from tokens() everywhere.
+        assert_eq!(stats.total.tokens(), 385);
+        assert_eq!(stats.today.tokens(), 150);
+        assert_eq!(stats.total.input, 300);
+        assert_eq!(stats.total.output, 75);
+        assert_eq!(stats.total.cache(), 1_000_011);
+        assert_eq!(stats.today.input, 100);
+        assert_eq!(stats.today.output, 50);
+        assert_eq!(stats.today.cache(), 0);
+        assert_eq!(message_breakdown("not json").tokens(), 0);
+        assert_eq!(message_breakdown("{\"tokens\":{\"input\":7}}").tokens(), 7);
     }
 }
