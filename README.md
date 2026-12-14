@@ -71,6 +71,8 @@ cargo build --release --locked
 | `opencode-keepr --desktop-sync` | Apply the Desktop wordmark/limit patch |
 | `opencode-keepr --desktop-restore` | Remove the Desktop patch |
 | `opencode-keepr --doctor` | Check the environment |
+| `opencode-keepr --check-update` | Check for a newer release |
+| `opencode-keepr --self-update` | Download, verify and install the latest release |
 | `opencode-keepr --version` | Print the version |
 
 ## Data
@@ -98,6 +100,25 @@ SOCKS5 proxy on port 40000; whole-PC mode uses the WARP adapter's IPv6 address.
 The guard rotates the WARP `/64` through `warp-cli`, checks the new egress
 address against Cloudflare's trace endpoint, and records failures so a bad
 address is not reused.
+
+## Updates and fallback model
+
+The app can update itself from GitHub releases. Settings > About can check
+for a newer release, download it, verify its SHA-256 against the published
+`SHA256SUMS.txt`, and swap the binary in place (background workers restart;
+a `.bak` copy of the previous binary is kept for rollback). The same flow is
+available from the terminal with `--check-update` and `--self-update`.
+
+If no fresh WARP address can be found after several rotations, the guard can
+continue a stuck chat once on an optional fallback model (`provider/model` in
+Protection > Auto-continue, or the `OPENCODE_KEEPR_FALLBACK_MODEL`
+environment variable). It is off unless set, and each chat gets at most one
+fallback attempt per stuck episode.
+
+Token totals (input + output + reasoning, cache excluded) are read from
+OpenCode's database and shown with your work stats on the Status page.
+Per-address token counts in the Spent addresses card are credited at hop
+time.
 
 ## Development
 

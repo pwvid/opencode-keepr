@@ -1,11 +1,12 @@
-//! Native tray icon, menu, tooltip and Windows notifications (no WebView).
+//! Native tray icon, menu and tooltip (no WebView).
+//!
+//! The icon is registered by window+id identity, without a GUID: on
+//! systems where Explorer has GUID-keyed icons persisted as hidden, a
+//! GUID-registered icon never appears in the tray overflow, while a
+//! window-identity icon shows up normally (verified on such a machine).
 
 use muda::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-
-/// Fixed identity so the shell keeps the user's "always show" choice across
-/// updates. The same value is stamped on balloon notifications.
-const TRAY_GUID: u128 = 0x6b65_6570_722d_4f50_454e_434f_4445_0001;
 
 pub enum UiEvent {
     Menu(muda::MenuId),
@@ -14,6 +15,8 @@ pub enum UiEvent {
     SetupDone(String),
     Diagnostics(String),
     HopDone(String),
+    UpdateFound(crate::core::update::UpdateInfo),
+    UpdateDownloaded(String),
 }
 
 pub struct Tray {
@@ -30,6 +33,7 @@ impl Tray {
         let toggle = MenuItem::with_id("toggle", "Turn protection off", true, None);
         let hop = MenuItem::with_id("hop", "Get a new IP", true, None);
         let logs = MenuItem::with_id("logs", "Open logs", true, None);
+        let update = MenuItem::with_id("update", "Check for updates", true, None);
         let quit = MenuItem::with_id("quit", "Quit", true, None);
         let sep_a = PredefinedMenuItem::separator();
         let sep_b = PredefinedMenuItem::separator();
@@ -45,6 +49,7 @@ impl Tray {
             &toggle,
             &hop,
             &logs,
+            &update,
             &sep_c,
             &quit,
         ])?;
@@ -53,7 +58,6 @@ impl Tray {
             .with_menu(Box::new(menu.clone()))
             .with_tooltip(tooltip(false, None, false))
             .with_icon(icon)
-            .with_guid(TRAY_GUID)
             .with_menu_on_left_click(false)
             .build()?;
 
@@ -77,33 +81,13 @@ impl Tray {
         let _ = self.icon.set_tooltip(Some(want));
     }
 
-    /// Show a Windows balloon. `tray-icon` has no notification API, so this uses
-    /// the same fixed GUID the icon was registered with.
-    pub fn notify(&self, title: &str, body: &str) -> bool {
-        #[cfg(windows)]
-        {
-            use windows::Win32::UI::Shell::{
-                NIF_GUID, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
-            };
-            use windows::core::GUID;
-
-            let mut data = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                uFlags: NIF_INFO | NIF_GUID,
-                guidItem: GUID::from_u128(TRAY_GUID),
-                dwInfoFlags: NIIF_INFO,
-                ..Default::default()
-            };
-            copy_wide(&mut data.szInfoTitle, title);
-            copy_wide(&mut data.szInfo, body);
-            // SAFETY: `data` is a complete NOTIFYICONDATAW for this call.
-            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (title, body);
-            false
-        }
+    /// Balloon notifications need a GUID identity to address the icon;
+    /// this app registers by window+id instead (see module docs), and
+    /// `tray-icon` exposes no balloon API, so this is currently a no-op.
+    /// Call sites are kept so a future GUID-backed implementation can
+    /// light them back up.
+    pub fn notify(&self, _title: &str, _body: &str) -> bool {
+        false
     }
 }
 
@@ -117,14 +101,6 @@ pub fn tooltip(off: bool, ip: Option<&str>, fixing: bool) -> String {
     match ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) => format!("opencode-keepr · protected · {ip}"),
         None => "opencode-keepr · waiting for WARP".into(),
-    }
-}
-
-#[cfg(windows)]
-fn copy_wide(dst: &mut [u16], text: &str) {
-    let limit = dst.len().saturating_sub(1);
-    for (slot, ch) in dst.iter_mut().zip(text.encode_utf16().take(limit)) {
-        *slot = ch;
     }
 }
 

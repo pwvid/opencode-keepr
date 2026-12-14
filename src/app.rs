@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::core::settings::{self, Settings};
 use crate::core::state::GuardState;
-use crate::core::{auto_resume, log, opencode, paths, pause, service};
+use crate::core::{auto_resume, log, opencode, paths, pause, service, update};
 use crate::desktop_brand;
 use crate::monitor::{Monitor, Snapshot};
 use crate::setup;
@@ -140,6 +140,9 @@ struct KeeprApp {
     log_refreshed: Instant,
     hop_running: bool,
     setup_running: bool,
+    update_info: Option<update::UpdateInfo>,
+    update_busy: bool,
+    fallback_text: String,
     last_ip: Option<String>,
     checks: Vec<setup::Check>,
     checks_at: Option<Instant>,
@@ -152,25 +155,21 @@ impl KeeprApp {
         apply_dark_titlebar(cc);
 
         let (tx, events) = mpsc::channel();
-        let tray = decode_icon(32)
-            .and_then(|(rgba, width, height)| tray_icon::Icon::from_rgba(rgba, width, height).ok())
-            .and_then(|icon| Tray::new(icon).ok());
-
-        if tray.is_some() {
-            let menu_tx = tx.clone();
-            let menu_ctx = cc.egui_ctx.clone();
-            muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
-                let _ = menu_tx.send(UiEvent::Menu(event.id));
-                menu_ctx.request_repaint();
-            })));
-
-            let tray_tx = tx.clone();
-            let tray_ctx = cc.egui_ctx.clone();
-            tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
-                let _ = tray_tx.send(UiEvent::Tray(event));
-                tray_ctx.request_repaint();
-            }));
-        }
+        let tray = match make_tray() {
+            Ok(tray) => {
+                register_tray_handlers(&tx, &cc.egui_ctx);
+                Some(tray)
+            }
+            Err(err) => {
+                // Not fatal: the window still works, it just cannot hide
+                // to the tray. Record it so the cause is diagnosable.
+                log::append(
+                    &paths::Paths::keeper_log(),
+                    format!("GUI: tray icon unavailable at startup: {err}"),
+                );
+                None
+            }
+        };
 
         if !paths::Paths::off_file().is_file() {
             std::thread::spawn(|| {
@@ -181,6 +180,18 @@ impl KeeprApp {
                 let _ = workers::ensure_started(workers::GUARD);
                 if keeper && !service::is_wired() {
                     let _ = service::wire(true);
+                }
+            });
+        }
+
+        update::clear_stale_lock();
+        if Settings::load().boolean(settings::keys::AUTO_UPDATE) {
+            let tx = tx.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                if let Ok(Some(info)) = update::check_latest() {
+                    let _ = tx.send(UiEvent::UpdateFound(info));
+                    ctx.request_repaint();
                 }
             });
         }
@@ -200,6 +211,9 @@ impl KeeprApp {
             log_refreshed: Instant::now(),
             hop_running: false,
             setup_running: false,
+            update_info: None,
+            update_busy: false,
+            fallback_text: Settings::load().text(settings::keys::FALLBACK_MODEL),
             last_ip: None,
             checks: Vec::new(),
             checks_at: None,
@@ -232,6 +246,11 @@ impl KeeprApp {
                         self.refresh_checks(true);
                         show_window(ctx);
                     }
+                    "update" => {
+                        self.tab = Tab::Settings;
+                        show_window(ctx);
+                        self.check_for_updates();
+                    }
                     "quit" => {
                         self.allow_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -248,7 +267,50 @@ impl KeeprApp {
                     self.setup_running = false;
                     self.notice(text);
                 }
-                UiEvent::Notice(text) => self.notice(text),
+                UiEvent::Notice(text) => {
+                    self.update_busy = false;
+                    self.notice(text);
+                }
+                UiEvent::UpdateFound(info) => {
+                    self.update_busy = false;
+                    if self
+                        .snapshot
+                        .settings
+                        .boolean(settings::keys::NOTIFY_UPDATES)
+                    {
+                        self.notice(format!(
+                            "opencode-keepr {} is available. Open Settings > About to install it.",
+                            info.version
+                        ));
+                    }
+                    self.update_info = Some(info);
+                }
+                UiEvent::UpdateDownloaded(path_text) => {
+                    self.update_busy = false;
+                    let dest = if workers::runs_from_install() {
+                        setup::installed_exe()
+                    } else {
+                        std::env::current_exe().unwrap_or_default()
+                    };
+                    match update::apply_update(Path::new(&path_text), &dest) {
+                        Ok(()) => {
+                            let version = self
+                                .update_info
+                                .as_ref()
+                                .map(|info| info.version.clone())
+                                .unwrap_or_else(|| "the new version".to_string());
+                            self.notice(format!(
+                                "Updating to opencode-keepr {version}; the app will close now."
+                            ));
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            update::clear_updating();
+                            self.notice(format!("Could not stage the update: {err}"));
+                        }
+                    }
+                }
                 UiEvent::Diagnostics(text) => {
                     ctx.copy_text(text);
                     self.notice(
@@ -264,17 +326,38 @@ impl KeeprApp {
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && self.tray.is_some()
-            && self
+        if !ctx.input(|i| i.viewport().close_requested())
+            || self.allow_close
+            || !self
                 .snapshot
                 .settings
                 .boolean(settings::keys::CLOSE_TO_TRAY)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
         }
+        // Tray creation can fail at startup (rare, but then closing would
+        // quit the app outright). Retry once here, before deciding.
+        if self.tray.is_none() {
+            match make_tray() {
+                Ok(tray) => {
+                    register_tray_handlers(&self.events_tx, ctx);
+                    self.tray = Some(tray);
+                    log::append(
+                        &paths::Paths::keeper_log(),
+                        "GUI: tray icon created on close retry",
+                    );
+                }
+                Err(err) => {
+                    log::append(
+                        &paths::Paths::keeper_log(),
+                        format!("GUI: tray icon unavailable on close: {err}"),
+                    );
+                    return;
+                }
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn set_protection(&mut self, on: bool) {
@@ -364,6 +447,10 @@ impl KeeprApp {
     fn hop(&mut self) {
         if self.snapshot.off {
             self.notice("Turn on opencode-keepr before changing IP.");
+            return;
+        }
+        if update::is_updating() {
+            self.notice("opencode-keepr is updating; wait for it to finish.");
             return;
         }
         if self.setup_running {
@@ -463,7 +550,7 @@ impl KeeprApp {
     }
 
     fn launch_desktop(&mut self) {
-        if self.setup_running || self.hop_running {
+        if self.setup_running || self.hop_running || update::is_updating() {
             self.notice("Wait for the current action to finish first.");
             return;
         }
@@ -497,7 +584,7 @@ impl KeeprApp {
     }
 
     fn launch_cli(&mut self) {
-        if self.setup_running || self.hop_running {
+        if self.setup_running || self.hop_running || update::is_updating() {
             self.notice("Wait for the current action to finish first.");
             return;
         }
@@ -510,6 +597,66 @@ impl KeeprApp {
                 Err(err) => err,
             };
             let _ = tx.send(UiEvent::Notice(text));
+            ctx.request_repaint();
+        });
+    }
+
+    fn check_for_updates(&mut self) {
+        if self.update_busy {
+            self.notice("An update check or download is already running.");
+            return;
+        }
+        if update::is_updating() {
+            self.notice("opencode-keepr is updating; wait for it to finish.");
+            return;
+        }
+        self.update_busy = true;
+        self.notice("Checking for updates…");
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            match update::check_latest() {
+                Ok(Some(info)) => {
+                    let _ = tx.send(UiEvent::UpdateFound(info));
+                }
+                Ok(None) => {
+                    let _ = tx.send(UiEvent::Notice(format!(
+                        "opencode-keepr {} is up to date.",
+                        VERSION
+                    )));
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::Notice(format!("Update check failed: {err}")));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn download_and_install_update(&mut self) {
+        if self.update_busy {
+            self.notice("An update check or download is already running.");
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        self.update_busy = true;
+        self.notice(format!("Downloading opencode-keepr {}…", info.version));
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            match update::download_and_verify(&info) {
+                Ok(path) => {
+                    let _ = tx.send(UiEvent::UpdateDownloaded(
+                        path.to_string_lossy().into_owned(),
+                    ));
+                }
+                Err(err) => {
+                    update::clear_updating();
+                    let _ = tx.send(UiEvent::Notice(format!("Update download failed: {err}")));
+                }
+            }
             ctx.request_repaint();
         });
     }
@@ -635,6 +782,10 @@ impl KeeprApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if primary_button(ui, "Install / Repair").clicked() {
+                    if update::is_updating() {
+                        self.notice("opencode-keepr is updating; wait for it to finish.");
+                        return;
+                    }
                     if self.setup_running {
                         self.notice("Install / Repair is already running.");
                         return;
@@ -977,19 +1128,42 @@ impl KeeprApp {
                 metric(&mut cols[2], "New IPs so far", &hops);
                 metric(&mut cols[3], "Your work", &work);
             });
+        });
 
-            if self.snapshot.tokens_total > 0 {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Tokens: {} total · {} today",
-                        fmt_tokens(self.snapshot.tokens_total),
-                        fmt_tokens(self.snapshot.tokens_today)
-                    ))
-                    .size(10.5)
-                    .color(DIM),
-                );
-            }
+        ui.add_space(12.0);
+
+        card(ui, |ui| {
+            section_title(ui, "Token usage");
+            ui.add_space(8.0);
+            let total = self.snapshot.tokens_total;
+            let today = self.snapshot.tokens_today;
+            let this_ip = self
+                .snapshot
+                .guard
+                .tokens_by_ip
+                .get(&self.snapshot.guard.token_ip)
+                .copied()
+                .unwrap_or(0);
+            let show = |n: i64| {
+                if n > 0 {
+                    fmt_tokens(n)
+                } else {
+                    "—".to_string()
+                }
+            };
+            ui.columns(3, |cols| {
+                metric(&mut cols[0], "Total tokens", &show(total));
+                metric(&mut cols[1], "Today", &show(today));
+                metric(&mut cols[2], "On this IP", &show(this_ip));
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Input + output + reasoning from OpenCode's database. Cache excluded.",
+                )
+                .size(10.5)
+                .color(DIM),
+            );
         });
 
         if self.snapshot.stuck_chats > 0 && !self.snapshot.off {
@@ -1319,6 +1493,53 @@ impl KeeprApp {
                     .color(DIM),
                 );
             });
+
+            ui.add_space(12.0);
+            hairline(ui);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Fallback model (optional)")
+                    .size(12.5)
+                    .color(TEXT),
+            );
+            ui.add_space(4.0);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.fallback_text)
+                    .desired_width(ui.available_width())
+                    .hint_text("provider/model, e.g. deepseek/deepseek-chat"),
+            );
+            if edit.lost_focus() {
+                let value = self.fallback_text.trim().to_string();
+                if value.is_empty() || auto_resume::parse_fallback_model(&value).is_some() {
+                    match settings::save(
+                        settings::keys::FALLBACK_MODEL,
+                        Value::String(value.clone()),
+                    ) {
+                        Ok(()) => {
+                            self.fallback_text = value.clone();
+                            self.notice(if value.is_empty() {
+                                "Fallback model is off.".to_string()
+                            } else {
+                                format!("Fallback model saved: {value}")
+                            });
+                        }
+                        Err(err) => {
+                            self.notice(format!("Could not save the fallback model: {err}"))
+                        }
+                    }
+                } else {
+                    self.notice("A fallback model must look like provider/model.");
+                    self.fallback_text = Settings::load().text(settings::keys::FALLBACK_MODEL);
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Used only when no fresh WARP address can be found after several tries. Leave empty to turn it off.",
+                )
+                .size(10.5)
+                .color(DIM),
+            );
         });
 
         ui.add_space(12.0);
@@ -1439,7 +1660,7 @@ impl KeeprApp {
             changed |= setting_switch(
                 ui,
                 "Close to tray",
-                "The X button hides opencode-keepr instead of quitting.",
+                "The X button hides the window in the tray instead of quitting. Protection keeps running; click the tray icon to bring it back.",
                 &self.snapshot.settings,
                 settings::keys::CLOSE_TO_TRAY,
             );
@@ -1535,7 +1756,45 @@ impl KeeprApp {
                     .size(10.5)
                     .color(DIM),
             );
+            ui.add_space(12.0);
+            hairline(ui);
+            ui.add_space(10.0);
+            let available_version = self.update_info.as_ref().map(|info| info.version.clone());
+            let update_label = if self.update_busy {
+                "Checking for updates…".to_string()
+            } else if let Some(version) = &available_version {
+                format!("Version {version} is available.")
+            } else {
+                "Use Check for updates to see the latest version.".to_string()
+            };
+            ui.label(RichText::new(update_label).size(11.5).color(MUTED));
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "Check for updates").clicked() {
+                    self.check_for_updates();
+                }
+                if let Some(version) = &available_version
+                    && primary_button(ui, &format!("Install v{version}")).clicked()
+                {
+                    self.download_and_install_update();
+                }
+            });
+            ui.add_space(10.0);
+            let _ = setting_switch(
+                ui,
+                "Check for updates automatically",
+                "Looks for a new opencode-keepr release when the app starts.",
+                &self.snapshot.settings,
+                settings::keys::AUTO_UPDATE,
+            );
+            let _ = setting_switch(
+                ui,
+                "Notify about updates",
+                "Shows a notice when a new version is available.",
+                &self.snapshot.settings,
+                settings::keys::NOTIFY_UPDATES,
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if secondary_button(ui, "Open data folder").clicked() {
                     open_path(&paths::Paths::root());
@@ -1761,6 +2020,51 @@ fn set_protection_files_at(root: &Path, on: bool) -> std::io::Result<()> {
         std::fs::write(&off, serde_json::to_vec_pretty(&body).unwrap_or_default())?;
     }
     Ok(())
+}
+
+fn make_tray() -> anyhow::Result<Tray> {
+    let icon = decode_icon(32)
+        .and_then(|(rgba, width, height)| tray_icon::Icon::from_rgba(rgba, width, height).ok())
+        .unwrap_or_else(fallback_tray_icon);
+    Tray::new(icon)
+}
+
+/// A plain accent square used only if the brand PNG cannot be decoded, so
+/// tray creation never depends on image decoding succeeding.
+fn fallback_tray_icon() -> tray_icon::Icon {
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let i = ((y * 32 + x) * 4) as usize;
+            let border = x < 2 || y < 2 || x >= 30 || y >= 30;
+            let (r, g, b) = if border {
+                (0x0b, 0x0b, 0x0b)
+            } else {
+                (0xff, 0x7a, 0x45)
+            };
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = 255;
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, 32, 32).expect("static fallback icon is valid")
+}
+
+fn register_tray_handlers(tx: &mpsc::Sender<UiEvent>, ctx: &egui::Context) {
+    let menu_tx = tx.clone();
+    let menu_ctx = ctx.clone();
+    muda::MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        let _ = menu_tx.send(UiEvent::Menu(event.id));
+        menu_ctx.request_repaint();
+    })));
+
+    let tray_tx = tx.clone();
+    let tray_ctx = ctx.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+        let _ = tray_tx.send(UiEvent::Tray(event));
+        tray_ctx.request_repaint();
+    }));
 }
 
 fn decode_icon(size: u32) -> Option<(Vec<u8>, u32, u32)> {

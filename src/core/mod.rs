@@ -10,3 +10,4 @@ pub mod pause;
 pub mod service;
 pub mod settings;
 pub mod state;
+pub mod update;

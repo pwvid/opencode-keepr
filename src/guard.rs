@@ -265,6 +265,7 @@ fn prune(state: &mut GuardState, now: i64) {
     let cutoff = now as f64 - PENDING_MAX_AGE;
     state.pending.retain(|_, at| *at >= cutoff);
     state.resumed.retain(|_, at| *at >= cutoff);
+    state.fallback_tried.retain(|_, at| *at >= cutoff);
 }
 
 fn resumable(state: &GuardState, now: i64) -> Vec<String> {
@@ -825,6 +826,7 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
             state.token_total_at_last_hop = total_tokens;
         }
         state.token_ip = egress::normalize_v6_64(&new_v6);
+        state.fallback_streak = 0;
         state.save();
         dispatch_auto_resume(state);
     } else if same_address {
@@ -833,19 +835,23 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
         state.last_ok_hop = paths::unix_now() as f64;
         state.hop_counted = state.last_ok_hop as i64;
         state.failed_hops += 1;
+        state.fallback_streak += 1;
         state.save();
         log::append(
             &Paths::guard_log(),
             format!(
-                "rotation ended on the same address ({new_v6}) — chat left paused instead of looping"
+                "rotation ended on the same address ({new_v6}) - chat left paused instead of looping"
             ),
         );
+        maybe_fallback_resume(state);
     } else {
+        state.fallback_streak += 1;
         state.save();
         log::append(
             &Paths::guard_log(),
-            "rotation failed — keeper will keep the tunnel alive, retrying next wall",
+            "rotation failed - keeper will keep the tunnel alive, retrying next wall",
         );
+        maybe_fallback_resume(state);
     }
 }
 
@@ -859,6 +865,60 @@ fn current_warp_ip(scope: &str) -> String {
         return addr.to_string();
     }
     String::new()
+}
+
+/// When rotation keeps failing in the same stuck episode and a fallback
+/// model is configured, continue the waiting chats once on that model
+/// instead of leaving them stopped. Each chat gets one fallback attempt
+/// per episode; a successful normal rotation resets the streak and the
+/// per-chat marks.
+fn maybe_fallback_resume(state: &mut GuardState) {
+    if state.fallback_streak < 3 || state.pending.is_empty() {
+        return;
+    }
+    if !warp_mode(&egress::load().mode) {
+        return;
+    }
+    if !auto_resume::is_enabled() {
+        return;
+    }
+    let Some(model) = auto_resume::fallback_model() else {
+        return;
+    };
+    let sids: Vec<String> = state
+        .pending
+        .keys()
+        .filter(|sid| !state.fallback_tried.contains_key(*sid))
+        .cloned()
+        .collect();
+    if sids.is_empty() {
+        return;
+    }
+    let now = paths::unix_now() as f64;
+    for sid in &sids {
+        state.fallback_tried.insert(sid.clone(), now);
+    }
+    state.save();
+    thread::sleep(Duration::from_secs(3));
+    let (sent, message) = auto_resume::resume_after_rotation_with_model(&sids, Some(&model));
+    let quota_note = if auto_resume::is_quota_error(&message) {
+        " (fallback quota also exhausted)"
+    } else {
+        ""
+    };
+    log::append(
+        &Paths::guard_log(),
+        format!(
+            "[fallback] no fresh address after {} failed rotations; continued {sent} chat(s) on {model}{quota_note}: {message}",
+            state.fallback_streak
+        ),
+    );
+    for sid in &sids {
+        state.resumed.insert(sid.clone(), now);
+        state.pending.remove(sid);
+    }
+    prune(state, paths::unix_now() as i64);
+    state.save();
 }
 
 fn dispatch_auto_resume(state: &mut GuardState) {
@@ -899,6 +959,7 @@ fn dispatch_auto_resume(state: &mut GuardState) {
     for sid in &sids {
         state.resumed.insert(sid.clone(), now);
         state.pending.remove(sid);
+        state.fallback_tried.remove(sid);
     }
     prune(state, paths::unix_now() as i64);
     state.save();

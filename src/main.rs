@@ -44,6 +44,8 @@ fn main() -> ExitCode {
             0
         }
         Some("--doctor") => doctor(),
+        Some("--check-update") => check_update(),
+        Some("--self-update") => self_update(),
         Some("--desktop-sync") => desktop_sync(),
         Some("--desktop-restore") => desktop_restore(),
         Some("--worker") => worker(args.get(1).map(String::as_str)),
@@ -73,9 +75,82 @@ fn help_text() -> String {
            opencode-keepr --desktop-sync   apply the OpenCode Desktop wordmark/limit patch\n\
            opencode-keepr --desktop-restore  remove the wordmark/limit patch\n\
            opencode-keepr --doctor         check the environment\n\
+           opencode-keepr --check-update   check for a newer release\n\
+           opencode-keepr --self-update    download, verify and install the latest release\n\
            opencode-keepr --version        print the version\n",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+fn check_update() -> u8 {
+    let mut out = cli::Console::open();
+    match core::update::check_latest() {
+        Ok(Some(info)) => {
+            out.line(format!(
+                "opencode-keepr {} is available (installed {})",
+                info.version,
+                env!("CARGO_PKG_VERSION")
+            ));
+            0
+        }
+        Ok(None) => {
+            out.line(format!(
+                "opencode-keepr {} is up to date",
+                env!("CARGO_PKG_VERSION")
+            ));
+            0
+        }
+        Err(err) => {
+            out.line(format!("update check failed: {err}"));
+            1
+        }
+    }
+}
+
+fn self_update() -> u8 {
+    let mut out = cli::Console::open();
+    match core::update::check_latest() {
+        Ok(Some(info)) => {
+            out.line(format!("downloading opencode-keepr {}…", info.version));
+            match core::update::download_and_verify(&info) {
+                Ok(path) => {
+                    let dest = if workers::runs_from_install() {
+                        setup::installed_exe()
+                    } else {
+                        std::env::current_exe().unwrap_or_default()
+                    };
+                    match core::update::apply_update(&path, &dest) {
+                        Ok(()) => {
+                            out.line(
+                                "update staged; the app will close and swap in the new binary",
+                            );
+                            0
+                        }
+                        Err(err) => {
+                            core::update::clear_updating();
+                            out.line(format!("could not stage the update: {err}"));
+                            1
+                        }
+                    }
+                }
+                Err(err) => {
+                    out.line(format!("download failed: {err}"));
+                    1
+                }
+            }
+        }
+        Ok(None) => {
+            out.line(format!(
+                "opencode-keepr {} is up to date",
+                env!("CARGO_PKG_VERSION")
+            ));
+            0
+        }
+        Err(err) => {
+            out.line(format!("update check failed: {err}"));
+            1
+        }
+    }
 }
 
 fn doctor() -> u8 {

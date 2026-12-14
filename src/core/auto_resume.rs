@@ -19,6 +19,7 @@ use crate::core::log;
 use crate::core::opencode;
 use crate::core::opencode_db;
 use crate::core::paths::{self, Paths};
+use crate::core::settings::{self, Settings};
 
 const VERIFY_SECONDS: u64 = 45;
 const RESULT_KEEP_SECONDS: f64 = 30.0 * 60.0;
@@ -201,9 +202,56 @@ struct Job {
     retried: bool,
 }
 
+/// Validate a fallback model string of the form `provider/model`.
+pub fn parse_fallback_model(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (provider, model) = value.split_once('/')?;
+    if provider.is_empty() || model.is_empty() || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// The configured fallback model, if any. `OPENCODE_KEEPR_FALLBACK_MODEL`
+/// wins over the saved setting; an empty or invalid value means off.
+pub fn fallback_model() -> Option<String> {
+    match std::env::var("OPENCODE_KEEPR_FALLBACK_MODEL") {
+        Ok(value) => parse_fallback_model(&value),
+        Err(_) => parse_fallback_model(&Settings::load().text(settings::keys::FALLBACK_MODEL)),
+    }
+}
+
+/// True when CLI output says a provider quota is exhausted (as opposed to
+/// the IP-based free limit), so retrying the same model cannot help.
+pub fn is_quota_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "insufficient",
+        "too many requests",
+        "usage limit",
+        "limit exceeded",
+        "exceeded your current quota",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower.split_whitespace().any(|word| word == "429")
+}
+
 /// Send `continue` to each listed chat. Returns how many launches started and
 /// any error notes. Verification happens on a background thread.
 pub fn resume_sessions(session_ids: &[String], retried: bool) -> (usize, Vec<String>) {
+    resume_sessions_model(session_ids, retried, None)
+}
+
+fn resume_sessions_model(
+    session_ids: &[String],
+    retried: bool,
+    model: Option<&str>,
+) -> (usize, Vec<String>) {
     let mut targets: Vec<&String> = Vec::new();
     for sid in session_ids {
         if !sid.is_empty() && !targets.contains(&sid) {
@@ -250,8 +298,15 @@ pub fn resume_sessions(session_ids: &[String], retried: bool) -> (usize, Vec<Str
         let out = File::create(&path).ok();
 
         let mut cmd = Command::new(&cli);
-        cmd.args(["run", "--session", sid, "continue"])
-            .stdin(Stdio::null());
+        let mut args: Vec<String> = vec!["run".to_string()];
+        if let Some(model) = model {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        args.push("--session".to_string());
+        args.push(sid.to_string());
+        args.push("continue".to_string());
+        cmd.args(&args).stdin(Stdio::null());
         if let Some(file) = out.as_ref() {
             cmd.stdout(
                 file.try_clone()
@@ -524,6 +579,15 @@ fn strip_ansi(text: &str) -> String {
 
 /// Resume each listed chat (or the most recent one when the list is empty).
 pub fn resume_after_rotation(session_ids: &[String]) -> (usize, String) {
+    resume_after_rotation_with_model(session_ids, None)
+}
+
+/// Like `resume_after_rotation`, optionally on a fallback model
+/// (`provider/model`) instead of the session's own model.
+pub fn resume_after_rotation_with_model(
+    session_ids: &[String],
+    model: Option<&str>,
+) -> (usize, String) {
     let cleared = opencode_db::clear_free_limit();
     let mut details = Vec::new();
     if cleared > 0 {
@@ -533,7 +597,7 @@ pub fn resume_after_rotation(session_ids: &[String]) -> (usize, String) {
     }
 
     if !session_ids.is_empty() {
-        let (sent, notes) = resume_sessions(session_ids, false);
+        let (sent, notes) = resume_sessions_model(session_ids, false, model);
         details.push(format!(
             "started 'continue' for {sent} of {} chat(s), awaiting confirmation",
             session_ids.len()
@@ -552,7 +616,15 @@ pub fn resume_after_rotation(session_ids: &[String]) -> (usize, String) {
     if let Some(session) = opencode_db::latest_session() {
         stop_stale_continues(&cli, &[&session.id]);
         let mut cmd = Command::new(&cli);
-        cmd.args(["run", "--session", &session.id, "continue"])
+        let mut args: Vec<String> = vec!["run".to_string()];
+        if let Some(model) = model {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        args.push("--session".to_string());
+        args.push(session.id.clone());
+        args.push("continue".to_string());
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -584,7 +656,14 @@ pub fn resume_after_rotation(session_ids: &[String]) -> (usize, String) {
         }
     } else {
         let mut cmd = Command::new(&cli);
-        cmd.args(["run", "--continue", "continue"])
+        let mut args: Vec<String> = vec!["run".to_string()];
+        if let Some(model) = model {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        args.push("--continue".to_string());
+        args.push("continue".to_string());
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -688,5 +767,31 @@ mod tests {
         mark_latest(&sid, 200);
         assert!(replaced_by_newer(&sid, 100));
         assert!(!replaced_by_newer(&sid, 200));
+    }
+
+    #[test]
+    fn fallback_model_parsing() {
+        assert_eq!(
+            parse_fallback_model("deepseek/deepseek-chat").as_deref(),
+            Some("deepseek/deepseek-chat")
+        );
+        assert_eq!(
+            parse_fallback_model("  openrouter/meta/muse-ember-1.1:free ").as_deref(),
+            Some("openrouter/meta/muse-ember-1.1:free")
+        );
+        assert_eq!(parse_fallback_model(""), None);
+        assert_eq!(parse_fallback_model("noslash"), None);
+        assert_eq!(parse_fallback_model("/model"), None);
+        assert_eq!(parse_fallback_model("provider/"), None);
+        assert_eq!(parse_fallback_model("provider/mo del"), None);
+    }
+
+    #[test]
+    fn quota_errors_are_recognised() {
+        assert!(is_quota_error("You exceeded your current quota"));
+        assert!(is_quota_error("Rate limit reached"));
+        assert!(is_quota_error("HTTP 429 Too Many Requests"));
+        assert!(!is_quota_error("provider.free-limit"));
+        assert!(!is_quota_error("connection refused"));
     }
 }
