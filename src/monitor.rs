@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crate::core::egress;
+use crate::core::opencode::{DesktopKind, find_desktop_install};
 use crate::core::opencode_db::TokenBreakdown;
 use crate::core::paths::{self, Paths};
 use crate::core::settings::Settings;
@@ -35,6 +36,9 @@ pub struct Snapshot {
     pub warp_checked: bool,
     pub warp_error: Option<String>,
     pub scope: String,
+    /// Which OpenCode Desktop layout is installed, if any. The settings page
+    /// uses this to mark the Electron-only brand switches on Rune installs.
+    pub desktop_kind: Option<DesktopKind>,
     pub stuck_chats: usize,
     pub failed_continues: usize,
     pub sessions: i64,
@@ -60,6 +64,7 @@ impl Default for Snapshot {
             warp_checked: false,
             warp_error: None,
             scope: egress::DEFAULT_SCOPE.into(),
+            desktop_kind: None,
             stuck_chats: 0,
             failed_continues: 0,
             sessions: 0,
@@ -236,6 +241,7 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
         warp_checked: cache.checked.is_some(),
         warp_error: cache.error.clone(),
         scope: config.warp_scope,
+        desktop_kind: find_desktop_install().map(|desktop| desktop.kind),
         stuck_chats: cache.stuck_chats,
         failed_continues: cache.failed_continues,
         sessions: cache.sessions,

@@ -125,6 +125,32 @@ impl LogKind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NoticeLevel {
+    Info,
+    Error,
+}
+
+impl NoticeLevel {
+    fn ttl(self) -> Duration {
+        match self {
+            NoticeLevel::Info => Duration::from_secs(6),
+            NoticeLevel::Error => Duration::from_secs(15),
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            NoticeLevel::Info => MUTED,
+            NoticeLevel::Error => RED,
+        }
+    }
+}
+
+fn notice_expired(level: NoticeLevel, elapsed: Duration) -> bool {
+    elapsed >= level.ttl()
+}
+
 struct KeeprApp {
     tab: Tab,
     snapshot: Snapshot,
@@ -134,7 +160,7 @@ struct KeeprApp {
     ctx: egui::Context,
     tray: Option<Tray>,
     allow_close: bool,
-    notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant, NoticeLevel)>,
     log_kind: LogKind,
     log_text: String,
     log_refreshed: Instant,
@@ -271,6 +297,12 @@ impl KeeprApp {
                     self.update_busy = false;
                     self.notice(text);
                 }
+                UiEvent::NoticeError(text) => {
+                    self.update_busy = false;
+                    self.setup_running = false;
+                    self.hop_running = false;
+                    self.notice_error(text);
+                }
                 UiEvent::UpdateFound(info) => {
                     self.update_busy = false;
                     if self
@@ -307,7 +339,7 @@ impl KeeprApp {
                         }
                         Err(err) => {
                             update::clear_updating();
-                            self.notice(format!("Could not stage the update: {err}"));
+                            self.notice_error(format!("Could not stage the update: {err}"));
                         }
                     }
                 }
@@ -377,7 +409,7 @@ impl KeeprApp {
                                 &paths::Paths::keeper_log(),
                                 "GUI: background protection did not start after turning protection on",
                             );
-                            let _ = tx.send(UiEvent::Notice(
+                            let _ = tx.send(UiEvent::NoticeError(
                                 "Protection is on, but background protection did not start. Open the logs."
                                     .into(),
                             ));
@@ -398,7 +430,7 @@ impl KeeprApp {
                                 &paths::Paths::keeper_log(),
                                 "GUI: background proxy port did not open; leaving OpenCode on its normal connection",
                             );
-                            let _ = tx.send(UiEvent::Notice(
+                            let _ = tx.send(UiEvent::NoticeError(
                                 "The background proxy couldn't start, so OpenCode was left on its normal \
                                  connection. Check the logs."
                                     .into(),
@@ -407,7 +439,7 @@ impl KeeprApp {
                             return;
                         }
                         if let Err(err) = service::wire(true) {
-                            let _ = tx.send(UiEvent::Notice(format!(
+                            let _ = tx.send(UiEvent::NoticeError(format!(
                                 "Protection is on, but OpenCode Desktop wasn't wired to the proxy: {err}"
                             )));
                             ctx.request_repaint();
@@ -421,7 +453,7 @@ impl KeeprApp {
                         if service::is_wired()
                             && let Err(err) = service::wire(false)
                         {
-                            let _ = tx.send(UiEvent::Notice(format!(
+                            let _ = tx.send(UiEvent::NoticeError(format!(
                                 "Protection is off, but OpenCode Desktop wasn't unwired: {err}"
                             )));
                             ctx.request_repaint();
@@ -431,7 +463,7 @@ impl KeeprApp {
                         let guard_stopped =
                             workers::wait_stopped(workers::GUARD, Duration::from_secs(2));
                         if !keeper_stopped || !guard_stopped {
-                            let _ = tx.send(UiEvent::Notice(
+                            let _ = tx.send(UiEvent::NoticeError(
                                 "Protection is off, but the old background process is still shutting down."
                                     .into(),
                             ));
@@ -440,7 +472,7 @@ impl KeeprApp {
                     });
                 }
             }
-            Err(err) => self.notice(format!("Could not change protection: {err}")),
+            Err(err) => self.notice_error(format!("Could not change protection: {err}")),
         }
     }
 
@@ -462,7 +494,7 @@ impl KeeprApp {
             return;
         }
         if warp::find_warp_cli().is_none() {
-            self.notice("Cloudflare WARP isn't installed (warp-cli.exe not found).");
+            self.notice_error("Cloudflare WARP isn't installed (warp-cli.exe not found).");
             return;
         }
         if crate::core::pacing::next_address_at("warp", paths::unix_now() as i64) > 0 {
@@ -483,6 +515,7 @@ impl KeeprApp {
                 .unwrap_or_default();
             let result = warp::hop_once(&scope, 5);
             pause::clear();
+            let failed = result.is_none();
             let text = match result {
                 Some(ip) => {
                     // Keep the guard's counter and the proxy's edge re-roll in step
@@ -509,7 +542,11 @@ impl KeeprApp {
                 }
             };
             log::append(&paths::Paths::keeper_log(), format!("GUI: {text}"));
-            let _ = tx.send(UiEvent::HopDone(text));
+            let _ = tx.send(if failed {
+                UiEvent::NoticeError(text)
+            } else {
+                UiEvent::HopDone(text)
+            });
             ctx.request_repaint();
         });
     }
@@ -544,7 +581,11 @@ impl KeeprApp {
             } else {
                 format!("Couldn't send it. Type 'continue' in the chat yourself. ({note})")
             };
-            let _ = tx.send(UiEvent::Notice(text));
+            let _ = tx.send(if sent > 0 {
+                UiEvent::Notice(text)
+            } else {
+                UiEvent::NoticeError(text)
+            });
             ctx.request_repaint();
         });
     }
@@ -563,22 +604,33 @@ impl KeeprApp {
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let text = if let Err(err) = desktop_brand::validate_install() {
-                err
+            let (text, failed) = if let Err(err) = desktop_brand::validate_install() {
+                (err, true)
             } else if protected && warp::find_warp_cli().is_none() {
-                "Cloudflare WARP isn't installed (warp-cli.exe not found), so Desktop was not opened protected."
-                    .to_string()
+                (
+                    "Cloudflare WARP isn't installed (warp-cli.exe not found), so Desktop was not opened protected."
+                        .to_string(),
+                    true,
+                )
             } else {
                 match opencode::launch_desktop() {
-                    Ok(()) if protected => {
+                    Ok(()) if protected => (
                         "OpenCode Desktop is opening. It was started with the local proxy."
-                            .to_string()
-                    }
-                    Ok(()) => "OpenCode Desktop is opening on your normal connection.".to_string(),
-                    Err(err) => err,
+                            .to_string(),
+                        false,
+                    ),
+                    Ok(()) => (
+                        "OpenCode Desktop is opening on your normal connection.".to_string(),
+                        false,
+                    ),
+                    Err(err) => (err, true),
                 }
             };
-            let _ = tx.send(UiEvent::Notice(text));
+            let _ = tx.send(if failed {
+                UiEvent::NoticeError(text)
+            } else {
+                UiEvent::Notice(text)
+            });
             ctx.request_repaint();
         });
     }
@@ -592,11 +644,11 @@ impl KeeprApp {
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let text = match opencode::launch_cli() {
-                Ok(()) => "The OpenCode terminal is open.".to_string(),
-                Err(err) => err,
+            let event = match opencode::launch_cli() {
+                Ok(()) => UiEvent::Notice("The OpenCode terminal is open.".to_string()),
+                Err(err) => UiEvent::NoticeError(err),
             };
-            let _ = tx.send(UiEvent::Notice(text));
+            let _ = tx.send(event);
             ctx.request_repaint();
         });
     }
@@ -626,7 +678,7 @@ impl KeeprApp {
                     )));
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::Notice(format!("Update check failed: {err}")));
+                    let _ = tx.send(UiEvent::NoticeError(format!("Update check failed: {err}")));
                 }
             }
             ctx.request_repaint();
@@ -654,7 +706,9 @@ impl KeeprApp {
                 }
                 Err(err) => {
                     update::clear_updating();
-                    let _ = tx.send(UiEvent::Notice(format!("Update download failed: {err}")));
+                    let _ = tx.send(UiEvent::NoticeError(format!(
+                        "Update download failed: {err}"
+                    )));
                 }
             }
             ctx.request_repaint();
@@ -678,7 +732,7 @@ impl KeeprApp {
                     "Auto-continue is off. Chats stay stopped until you type 'continue'."
                 });
             }
-            Err(err) => self.notice(format!("Could not change auto-continue: {err}")),
+            Err(err) => self.notice_error(format!("Could not change auto-continue: {err}")),
         }
     }
 
@@ -717,11 +771,11 @@ impl KeeprApp {
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let text = match setup::fix(&check) {
-                Ok(note) => note,
-                Err(err) => format!("{}: {err}", check.name),
+            let event = match setup::fix(&check) {
+                Ok(note) => UiEvent::Notice(note),
+                Err(err) => UiEvent::NoticeError(format!("{}: {err}", check.name)),
             };
-            let _ = tx.send(UiEvent::Notice(text));
+            let _ = tx.send(event);
             ctx.request_repaint();
         });
         self.checks_at = None;
@@ -741,7 +795,11 @@ impl KeeprApp {
                     format!(" {}", notes.join(" · "))
                 }
             );
-            let _ = tx.send(UiEvent::Notice(text));
+            let _ = tx.send(if fixed < total {
+                UiEvent::NoticeError(text)
+            } else {
+                UiEvent::Notice(text)
+            });
             ctx.request_repaint();
         });
         self.checks_at = None;
@@ -795,11 +853,13 @@ impl KeeprApp {
                     let tx = self.events_tx.clone();
                     let ctx = self.ctx.clone();
                     std::thread::spawn(move || {
-                        let text = match setup::install_or_repair() {
-                            Ok(note) => note,
-                            Err(err) => format!("Install / Repair failed: {err}"),
+                        let event = match setup::install_or_repair() {
+                            Ok(note) => UiEvent::SetupDone(note),
+                            Err(err) => {
+                                UiEvent::NoticeError(format!("Install / Repair failed: {err}"))
+                            }
                         };
-                        let _ = tx.send(UiEvent::SetupDone(text));
+                        let _ = tx.send(event);
                         ctx.request_repaint();
                     });
                     self.checks_at = None;
@@ -935,7 +995,11 @@ impl KeeprApp {
     }
 
     fn notice(&mut self, text: impl Into<String>) {
-        self.notice = Some((text.into(), Instant::now()));
+        self.notice = Some((text.into(), Instant::now(), NoticeLevel::Info));
+    }
+
+    fn notice_error(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now(), NoticeLevel::Error));
     }
 
     fn reload_log(&mut self) {
@@ -1490,7 +1554,7 @@ impl KeeprApp {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if switch(ui, &mut on).changed() {
+                    if switch(ui, &mut on, true, "Auto-continue").changed() {
                         self.set_auto_continue(on);
                     }
                 });
@@ -1539,11 +1603,11 @@ impl KeeprApp {
                             });
                         }
                         Err(err) => {
-                            self.notice(format!("Could not save the fallback model: {err}"))
+                            self.notice_error(format!("Could not save the fallback model: {err}"))
                         }
                     }
                 } else {
-                    self.notice("A fallback model must look like provider/model.");
+                    self.notice_error("A fallback model must look like provider/model.");
                     self.fallback_text = Settings::load().text(settings::keys::FALLBACK_MODEL);
                 }
             }
@@ -1584,13 +1648,13 @@ impl KeeprApp {
                     let _ = warp::run_warp(&["connect"], Duration::from_secs(15));
                 });
             }
-            Err(err) => self.notice(format!("Could not change the WARP scope: {err}")),
+            Err(err) => self.notice_error(format!("Could not change the WARP scope: {err}")),
         }
     }
 
     fn reconnect_warp(&mut self) {
         if warp::find_warp_cli().is_none() {
-            self.notice("warp-cli was not found. Install Cloudflare WARP first.");
+            self.notice_error("warp-cli was not found. Install Cloudflare WARP first.");
             return;
         }
         let scope = self.snapshot.scope.clone();
@@ -1605,7 +1669,7 @@ impl KeeprApp {
 
     fn repair_warp(&mut self) {
         if warp::find_warp_cli().is_none() {
-            self.notice("warp-cli was not found. Install Cloudflare WARP first.");
+            self.notice_error("warp-cli was not found. Install Cloudflare WARP first.");
             return;
         }
         let scope = self.snapshot.scope.clone();
@@ -1678,6 +1742,7 @@ impl KeeprApp {
                 "The X button hides the window in the tray instead of quitting. Protection keeps running; click the tray icon to bring it back.",
                 &self.snapshot.settings,
                 settings::keys::CLOSE_TO_TRAY,
+                true,
             );
             if setting_switch(
                 ui,
@@ -1685,6 +1750,7 @@ impl KeeprApp {
                 "Turns protection on by itself when you sign in.",
                 &self.snapshot.settings,
                 settings::keys::START_WITH_WINDOWS,
+                true,
             ) {
                 changed = true;
                 autostart = Some(Settings::load().boolean(settings::keys::START_WITH_WINDOWS));
@@ -1696,19 +1762,41 @@ impl KeeprApp {
         card(ui, |ui| {
             section_title(ui, "OpenCode Desktop");
             ui.add_space(8.0);
+            // The wordmark/free-limit patch edits Electron's app.asar; the
+            // Rune shell (upstream v2.6.2+) has none, so the switches are
+            // disabled there instead of looking functional while doing nothing.
+            let (brand_enabled, wordmark_desc, banner_desc) = match self.snapshot.desktop_kind {
+                Some(opencode::DesktopKind::Electron) => (
+                    true,
+                    "Show the opencode-keepr wordmark on the OpenCode start screen.",
+                    "Hide the card that replaces the chat box at the free limit.",
+                ),
+                Some(opencode::DesktopKind::Rune) => (
+                    false,
+                    "Not supported on the Rune desktop (OpenCode v2.6.2+). Applies to the classic Electron desktop only.",
+                    "Not supported on the Rune desktop (OpenCode v2.6.2+). Applies to the classic Electron desktop only.",
+                ),
+                None => (
+                    false,
+                    "OpenCode Desktop was not found on this computer.",
+                    "OpenCode Desktop was not found on this computer.",
+                ),
+            };
             let wordmark = setting_switch(
                 ui,
                 "opencode-keepr wordmark",
-                "Show the opencode-keepr wordmark on the OpenCode start screen.",
+                wordmark_desc,
                 &self.snapshot.settings,
                 settings::keys::DESKTOP_BRAND,
+                brand_enabled,
             );
             let banner = setting_switch(
                 ui,
                 "Hide the free-limit card",
-                "Hide the card that replaces the chat box at the free limit.",
+                banner_desc,
                 &self.snapshot.settings,
                 settings::keys::HIDE_LIMIT_BANNER,
+                brand_enabled,
             );
             changed |= wordmark || banner;
             brand_changed = wordmark || banner;
@@ -1721,12 +1809,18 @@ impl KeeprApp {
             let tx = self.events_tx.clone();
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
-                let text = match workers::set_autostart(on) {
-                    Ok(()) if on => "Protection now starts by itself when you sign in.".to_string(),
-                    Ok(()) => "Protection no longer starts when you sign in.".to_string(),
-                    Err(err) => format!("Couldn't set up the sign-in tasks: {err}"),
+                let event = match workers::set_autostart(on) {
+                    Ok(()) if on => {
+                        UiEvent::Notice("Protection now starts by itself when you sign in.".into())
+                    }
+                    Ok(()) => {
+                        UiEvent::Notice("Protection no longer starts when you sign in.".into())
+                    }
+                    Err(err) => {
+                        UiEvent::NoticeError(format!("Couldn't set up the sign-in tasks: {err}"))
+                    }
                 };
-                let _ = tx.send(UiEvent::Notice(text));
+                let _ = tx.send(event);
                 ctx.request_repaint();
             });
         }
@@ -1734,14 +1828,16 @@ impl KeeprApp {
             let tx = self.events_tx.clone();
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
-                let text = match desktop_brand::sync() {
+                let event = match desktop_brand::sync() {
                     desktop_brand::Sync::Ok => {
-                        "OpenCode Desktop is already up to date.".to_string()
+                        UiEvent::Notice("OpenCode Desktop is already up to date.".to_string())
                     }
-                    desktop_brand::Sync::Skip(msg) => msg.to_string(),
-                    desktop_brand::Sync::Changed(msg) | desktop_brand::Sync::Failed(msg) => msg,
+                    desktop_brand::Sync::Skip(msg) => UiEvent::Notice(msg.to_string()),
+                    desktop_brand::Sync::Unsupported(msg) => UiEvent::Notice(msg.to_string()),
+                    desktop_brand::Sync::Changed(msg) => UiEvent::Notice(msg),
+                    desktop_brand::Sync::Failed(msg) => UiEvent::NoticeError(msg),
                 };
-                let _ = tx.send(UiEvent::Notice(text));
+                let _ = tx.send(event);
                 ctx.request_repaint();
             });
         }
@@ -1801,6 +1897,7 @@ impl KeeprApp {
                 "Looks for a new opencode-keepr release when the app starts.",
                 &self.snapshot.settings,
                 settings::keys::AUTO_UPDATE,
+                true,
             );
             let _ = setting_switch(
                 ui,
@@ -1808,6 +1905,7 @@ impl KeeprApp {
                 "Shows a notice when a new version is available.",
                 &self.snapshot.settings,
                 settings::keys::NOTIFY_UPDATES,
+                true,
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1825,13 +1923,13 @@ impl KeeprApp {
         if self
             .notice
             .as_ref()
-            .map(|(_, at)| at.elapsed() >= Duration::from_secs(6))
+            .map(|(_, at, level)| notice_expired(*level, at.elapsed()))
             .unwrap_or(false)
         {
             self.notice = None;
         }
-        if let Some((text, _)) = &self.notice {
-            ui.label(RichText::new(text).size(11.5).color(MUTED));
+        if let Some((text, _, level)) = &self.notice {
+            ui.label(RichText::new(text).size(11.5).color(level.color()));
             ui.add_space(8.0);
         }
     }
@@ -2244,17 +2342,22 @@ fn setting_switch(
     description: &str,
     settings: &Settings,
     key: &str,
+    enabled: bool,
 ) -> bool {
     let mut value = settings.boolean(key);
     let mut changed = false;
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(13.0).color(TEXT));
+            ui.label(
+                RichText::new(title)
+                    .size(13.0)
+                    .color(if enabled { TEXT } else { MUTED }),
+            );
             ui.label(RichText::new(description).size(11.5).color(MUTED));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if switch(ui, &mut value).changed() {
+            if switch(ui, &mut value, enabled, title).changed() {
                 changed = true;
             }
         });
@@ -2267,17 +2370,42 @@ fn setting_switch(
     changed
 }
 
-fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+/// Pure toggle decision for the custom switch (unit-tested without egui).
+fn switch_should_toggle(clicked: bool, focused: bool, space: bool, enter: bool) -> bool {
+    clicked || (focused && (space || enter))
+}
+
+fn switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: &str) -> egui::Response {
     let desired = vec2(38.0, 20.0);
-    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
+    if enabled {
+        if response.clicked() {
+            response.request_focus();
+        }
+        let (space, enter) = ui.ctx().input(|i| {
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        if switch_should_toggle(response.clicked(), response.has_focus(), space, enter) {
+            *on = !*on;
+            response.mark_changed();
+        }
     }
 
-    let track = if *on { ACCENT } else { PANEL_2 };
-    let border = if *on { ACCENT } else { BORDER };
-    let knob = if *on { BG } else { MUTED };
+    let (track, border, knob) = if !enabled {
+        (PANEL, BORDER, DIM)
+    } else if *on {
+        (ACCENT, ACCENT, BG)
+    } else {
+        (PANEL_2, BORDER, MUTED)
+    };
 
     ui.painter()
         .rect_filled(rect, CornerRadius::same(10), track);
@@ -2287,6 +2415,14 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(12),
+            Stroke::new(1.5, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
     let knob_x = if *on {
         rect.right() - 10.0
     } else {
@@ -2295,6 +2431,9 @@ fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     ui.painter()
         .circle_filled(egui::pos2(knob_x, rect.center().y), 6.5, knob);
 
+    if enabled && !label.is_empty() {
+        response = response.on_hover_text(label);
+    }
     response
 }
 
@@ -2415,5 +2554,26 @@ mod tests {
         assert!(!off.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switch_toggles_on_click_or_focused_space_enter_only() {
+        assert!(switch_should_toggle(true, false, false, false));
+        assert!(switch_should_toggle(false, true, true, false));
+        assert!(switch_should_toggle(false, true, false, true));
+        // Keys without focus, and focus alone, never toggle.
+        assert!(!switch_should_toggle(false, false, true, true));
+        assert!(!switch_should_toggle(false, true, false, false));
+    }
+
+    #[test]
+    fn error_notices_outlive_info_notices() {
+        assert!(!notice_expired(NoticeLevel::Info, Duration::from_secs(5)));
+        assert!(notice_expired(NoticeLevel::Info, Duration::from_secs(6)));
+        assert!(!notice_expired(NoticeLevel::Error, Duration::from_secs(6)));
+        assert!(!notice_expired(NoticeLevel::Error, Duration::from_secs(14)));
+        assert!(notice_expired(NoticeLevel::Error, Duration::from_secs(15)));
+        assert_eq!(NoticeLevel::Error.color(), RED);
+        assert_eq!(NoticeLevel::Info.color(), MUTED);
     }
 }

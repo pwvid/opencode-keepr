@@ -250,6 +250,10 @@ fn desktop_sync() -> u8 {
             out.line(message);
             0
         }
+        desktop_brand::Sync::Unsupported(message) => {
+            out.line(message);
+            0
+        }
         desktop_brand::Sync::Changed(message) => {
             out.line(message);
             0
@@ -269,6 +273,10 @@ fn desktop_restore() -> u8 {
             0
         }
         desktop_brand::Sync::Skip(message) => {
+            out.line(message);
+            0
+        }
+        desktop_brand::Sync::Unsupported(message) => {
             out.line(message);
             0
         }

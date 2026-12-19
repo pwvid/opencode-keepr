@@ -137,7 +137,9 @@ fn desktop_brand_watch() -> anyhow::Result<()> {
             desktop_brand::Sync::Changed(msg) | desktop_brand::Sync::Failed(msg) => {
                 format!("desktop wordmark: {msg}")
             }
-            desktop_brand::Sync::Ok | desktop_brand::Sync::Skip(_) => String::new(),
+            desktop_brand::Sync::Ok
+            | desktop_brand::Sync::Skip(_)
+            | desktop_brand::Sync::Unsupported(_) => String::new(),
         };
         if !line.is_empty() && line != last {
             log::append(&Paths::keeper_log(), &line);

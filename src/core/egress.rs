@@ -153,6 +153,26 @@ pub fn path_leaking(max_age: u64) -> bool {
     leak && crate::core::paths::unix_now().saturating_sub(checked) <= max_age
 }
 
+/// Pure freshness check behind `path_proven` (unit-tested without touching disk).
+fn proven(checked: u64, warp: &str, leak: bool, now: u64, max_age: u64) -> bool {
+    !leak && (warp == "on" || warp == "plus") && now.saturating_sub(checked) <= max_age
+}
+
+/// True only with a fresh trace record proving traffic leaves through WARP.
+/// A missing, corrupt, or stale record does not count as proven.
+pub fn path_proven(max_age: u64) -> bool {
+    let Ok(bytes) = std::fs::read(leak_file()) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let checked = value.get("checked").and_then(Value::as_f64).unwrap_or(0.0) as u64;
+    let leak = value.get("leak").and_then(Value::as_bool).unwrap_or(false);
+    let warp = value.get("warp").and_then(Value::as_str).unwrap_or("");
+    proven(checked, warp, leak, crate::core::paths::unix_now(), max_age)
+}
+
 /// The block OpenCode tracks its free limit by: an IPv6 address's /64 prefix,
 /// or an IPv4 address unchanged. Returns an empty string for invalid input.
 pub fn normalize_v6_64(addr: &str) -> String {
@@ -189,5 +209,17 @@ mod tests {
         };
         assert!(!egress.isolated());
         assert_eq!(Egress::default().warp_scope, "isolated");
+    }
+
+    #[test]
+    fn proven_requires_a_fresh_warp_on_record() {
+        // Fresh warp=on/plus proves the path; the age boundary itself counts.
+        assert!(proven(1_000, "on", false, 1_120, 120));
+        assert!(proven(1_000, "plus", false, 1_000, 120));
+        // Stale, leaking, warp=off, and missing (checked=0) never prove it.
+        assert!(!proven(1_000, "on", false, 1_121, 120));
+        assert!(!proven(1_000, "on", true, 1_000, 120));
+        assert!(!proven(1_000, "off", false, 1_000, 120));
+        assert!(!proven(0, "on", false, 1_000, 120));
     }
 }

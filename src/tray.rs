@@ -12,6 +12,7 @@ pub enum UiEvent {
     Menu(muda::MenuId),
     Tray(tray_icon::TrayIconEvent),
     Notice(String),
+    NoticeError(String),
     SetupDone(String),
     Diagnostics(String),
     HopDone(String),

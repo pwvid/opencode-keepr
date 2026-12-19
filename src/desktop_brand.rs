@@ -38,17 +38,22 @@ pub enum Sync {
     Ok,
     /// Nothing was touched (Desktop is open, or the build protects its files).
     Skip(&'static str),
+    /// Desktop is installed but this build cannot be patched (Rune shell has
+    /// no asar). Saying so beats a silent "already up to date".
+    Unsupported(&'static str),
     Changed(String),
     Failed(String),
 }
+
+const RUNE_UNSUPPORTED: &str = "This OpenCode Desktop (Rune shell, upstream v2.6.2+) has no app.asar to patch, so the wordmark and free-limit card settings don't apply to it. They still work on the classic Electron desktop.";
 
 pub fn sync() -> Sync {
     let Some(desktop) = find_desktop_install() else {
         return Sync::Ok;
     };
-    // Upstream v2.6.2+ (Rune shell) has no asar to patch; skip silently.
+    // Upstream v2.6.2+ (Rune shell) has no asar to patch.
     if !patchable(&desktop) {
-        return Sync::Ok;
+        return Sync::Unsupported(RUNE_UNSUPPORTED);
     }
     let dir = desktop.dir;
     if desktop_running(&dir) {
@@ -90,7 +95,7 @@ pub fn restore() -> Sync {
         return Sync::Ok;
     };
     if !patchable(&desktop) {
-        return Sync::Ok;
+        return Sync::Unsupported(RUNE_UNSUPPORTED);
     }
     let dir = desktop.dir;
     if desktop_running(&dir) {

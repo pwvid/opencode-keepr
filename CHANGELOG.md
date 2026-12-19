@@ -2,6 +2,34 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.2] - 2026-12-19
+
+### Fixed
+- **The local proxy no longer falls back to a direct connection.** In
+  app-only mode, hosts other than `opencode.ai/.com` used to go out with the
+  real IP when WARP's SOCKS proxy was down; in whole-PC mode an unpinned
+  direct socket could carry OpenCode traffic when pinning to the WARP
+  adapter failed. Traffic through the proxy now fails closed in both
+  scopes until WARP is reachable again (loopback stays direct).
+- **A stale WARP trace blocks instead of passing.** The proxy now requires
+  a fresh keeper trace (≤120 s) proving `warp=on/plus` before sending
+  traffic out, refreshing the trace once when it is missing or stale.
+  While the keeper is paused, only a record that positively proves a leak
+  blocks traffic, as before.
+
+- **Desktop brand switches say when they don't apply.** On the Rune
+  desktop (upstream v2.6.2+, no `app.asar`) the wordmark and free-limit
+  card switches are now disabled with an explanation instead of looking
+  functional; `--desktop-sync`/`--desktop-restore` report the same
+  instead of a silent "already up to date". They still work on the
+  classic Electron desktop.
+- **Error notices are distinguishable.** Failures (`Couldn't…`, failed
+  updates, WARP not found, and the like) now show in red and stay up for
+  15 s instead of fading with the info notices after 6 s.
+- **Switches work from the keyboard.** Custom switches take Tab focus,
+  toggle with Space/Enter, and show a focus ring; disabled switches are
+  skipped.
+
 ## [2.0.1] - 2026-12-19
 
 ### Fixed

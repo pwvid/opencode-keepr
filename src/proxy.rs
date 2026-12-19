@@ -2,7 +2,7 @@
 //!
 //! Listens on `127.0.0.1:41987`. App-only mode tunnels through WARP's SOCKS5
 //! proxy on port 40000; whole-PC mode uses the WARP adapter's IPv6 address.
-//! OpenCode hosts are never allowed to fall back to the user's own connection.
+//! Proxied traffic is never allowed to fall back to the user's own connection.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::core::{egress, log, paths};
+use crate::core::{egress, log, paths, pause};
 use crate::warp;
 
 const MAX_HEAD: usize = 65_536;
@@ -283,6 +283,35 @@ impl From<io::Error> for RouteError {
     }
 }
 
+/// How long a keeper trace record may age before the path counts as unproven.
+/// The keeper's path watch traces every 20 seconds while it is active.
+const PROVEN_MAX_AGE: u64 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Socks,
+    Pinned,
+    FailClosed,
+}
+
+/// The only routes worth taking: WARP's SOCKS proxy (app-only) or a socket
+/// pinned to the WARP adapter (whole-PC). Anything else fails closed.
+fn route_decision(isolated: bool, socks_ok: bool, pinned_ok: bool) -> Route {
+    if isolated {
+        if socks_ok {
+            Route::Socks
+        } else if pinned_ok {
+            Route::Pinned
+        } else {
+            Route::FailClosed
+        }
+    } else if pinned_ok {
+        Route::Pinned
+    } else {
+        Route::FailClosed
+    }
+}
+
 async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
     let clean = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if clean == "127.0.0.1" || clean == "localhost" || clean == "::1" {
@@ -292,10 +321,36 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
     let config = egress::load();
     let opencode = is_opencode_host(&clean);
 
-    if opencode && config.isolated() && egress::path_leaking(120) {
-        return Err(RouteError::NoRealIp(
-            "WARP says connected but is sending traffic out with the real IP".into(),
-        ));
+    // Fail closed unless a fresh keeper trace proves the path leaves through
+    // WARP. While paused the keeper writes no traces, so there only a record
+    // that positively proves a leak blocks traffic.
+    if pause::is_paused() {
+        if opencode && config.isolated() && egress::path_leaking(120) {
+            return Err(RouteError::NoRealIp(
+                "WARP says connected but is sending traffic out with the real IP".into(),
+            ));
+        }
+    } else if !egress::path_proven(PROVEN_MAX_AGE) {
+        // One synchronous refresh (egress_ip records the trace itself). The
+        // 10 s budget matches the SOCKS attempt timeout: WARP's proxy-mode
+        // handshake to the trace endpoints routinely takes longer than 4 s.
+        let scope = config.warp_scope.clone();
+        let _ = tokio::task::spawn_blocking(move || warp::egress_ip(&scope, 10)).await;
+        if !egress::path_proven(PROVEN_MAX_AGE) {
+            log_throttled(
+                &clean,
+                format!(
+                    "proxy: no fresh WARP trace proves the path for {clean}; \
+                     not sending it out with your own IP"
+                ),
+            );
+            return Err(RouteError::NoRealIp(
+                "WARP hasn't proven it's carrying this connection yet, so it was not \
+                 sent out with your own IP. opencode-keepr is reconnecting WARP - \
+                 try again in a minute"
+                    .into(),
+            ));
+        }
     }
 
     if config.isolated() {
@@ -306,6 +361,7 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
             Duration::from_secs(4)
         };
         let mut last_error = String::new();
+        let mut socks_stream = None;
         for attempt in 0..attempts {
             match socks5_connect(
                 SocketAddr::from(([127, 0, 0, 1], warp::WARP_PROXY_PORT)),
@@ -315,7 +371,10 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
             )
             .await
             {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    socks_stream = Some(stream);
+                    break;
+                }
                 Err(err) => {
                     last_error = err.to_string();
                     if attempt + 1 < attempts {
@@ -326,56 +385,62 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
         }
 
         // WARP may be running as a full tunnel instead of proxy mode. Its adapter
-        // is then up, so pinning to it still keeps traffic on WARP.
-        if let Some(local) = warp::local_v6()
-            && paths::is_cloudflare_v6(&local)
-            && let Ok(stream) = pinned_connect(&clean, port, local).await
-        {
-            return Ok(stream);
+        // is then up, so pinning to it still keeps traffic on WARP. Only worth
+        // trying when the SOCKS route already failed.
+        let mut pinned_stream = None;
+        if socks_stream.is_none() {
+            pinned_stream = match warp::local_v6() {
+                Some(local) if paths::is_cloudflare_v6(&local) => {
+                    pinned_connect(&clean, port, local).await.ok()
+                }
+                _ => None,
+            };
         }
 
-        if opencode {
+        return match route_decision(true, socks_stream.is_some(), pinned_stream.is_some()) {
+            Route::Socks => Ok(socks_stream
+                .take()
+                .expect("route_decision(Socks) requires socks_ok")),
+            Route::Pinned => Ok(pinned_stream
+                .take()
+                .expect("route_decision(Pinned) requires pinned_ok")),
+            Route::FailClosed => {
+                log_throttled(
+                    &clean,
+                    format!("proxy: cannot reach {clean} through WARP: {last_error}"),
+                );
+                Err(RouteError::NoRealIp(format!(
+                    "WARP proxy isn't answering ({last_error}); not sending this out with your own IP"
+                )))
+            }
+        };
+    }
+
+    // Whole-PC mode: only a socket pinned to the WARP adapter is trusted to
+    // stay inside the tunnel; an unpinned direct socket is not.
+    let mut pinned_stream = match warp::local_v6() {
+        Some(local) if paths::is_cloudflare_v6(&local) => {
+            pinned_connect(&clean, port, local).await.ok()
+        }
+        _ => None,
+    };
+    match route_decision(false, false, pinned_stream.is_some()) {
+        Route::Pinned => Ok(pinned_stream
+            .take()
+            .expect("route_decision(Pinned) requires pinned_ok")),
+        _ => {
             log_throttled(
                 &clean,
-                format!("proxy: cannot reach {clean} through WARP: {last_error}"),
+                format!(
+                    "proxy: WARP adapter is down or unreachable; not sending {clean} \
+                     out with your own IP"
+                ),
             );
-            return Err(RouteError::NoRealIp(format!(
-                "WARP proxy isn't answering ({last_error}); not sending OpenCode out with your own IP"
-            )));
-        }
-
-        log_throttled(
-            &clean,
-            format!(
-                "proxy: cannot reach {clean} through WARP ({last_error}); using a direct connection"
-            ),
-        );
-        return Ok(connect_direct(&clean, port, Duration::from_secs(8)).await?);
-    }
-
-    // Whole-PC mode: the WARP adapter carries every socket.
-    if let Some(local) = warp::local_v6() {
-        if paths::is_cloudflare_v6(&local)
-            && let Ok(stream) = pinned_connect(&clean, port, local).await
-        {
-            return Ok(stream);
-        }
-        if opencode {
-            return Ok(connect_direct(&clean, port, Duration::from_secs(8)).await?);
+            Err(RouteError::NoRealIp(
+                "WARP's adapter is down; not sending this out with your own IP".into(),
+            ))
         }
     }
-
-    if opencode {
-        log_throttled(
-            &clean,
-            format!("proxy: WARP adapter is down; not sending {clean} out with your own IP"),
-        );
-        return Err(RouteError::NoRealIp(
-            "WARP's adapter is down; not sending OpenCode out with your own IP".into(),
-        ));
-    }
-
-    Ok(connect_direct(&clean, port, Duration::from_secs(8)).await?)
 }
 
 async fn connect_direct(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
@@ -549,6 +614,20 @@ mod tests {
         assert!(is_opencode_host("cdn.opencode.com"));
         assert!(!is_opencode_host("example.com"));
         assert!(!is_opencode_host("notopencode.ai"));
+    }
+
+    #[test]
+    fn route_decision_fails_closed_without_a_warp_route() {
+        // App-only: SOCKS first, then the pinned adapter, never direct.
+        assert_eq!(route_decision(true, true, true), Route::Socks);
+        assert_eq!(route_decision(true, true, false), Route::Socks);
+        assert_eq!(route_decision(true, false, true), Route::Pinned);
+        assert_eq!(route_decision(true, false, false), Route::FailClosed);
+        // Whole-PC: only the pinned adapter counts; SOCKS is not attempted.
+        assert_eq!(route_decision(false, true, true), Route::Pinned);
+        assert_eq!(route_decision(false, false, true), Route::Pinned);
+        assert_eq!(route_decision(false, true, false), Route::FailClosed);
+        assert_eq!(route_decision(false, false, false), Route::FailClosed);
     }
 
     #[test]
