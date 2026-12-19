@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::core::log;
+use crate::core::opencode::{DesktopKind, find_desktop_install, patchable};
 use crate::core::paths::{self, Paths};
 use crate::core::settings::{self, Settings};
 
@@ -42,9 +43,14 @@ pub enum Sync {
 }
 
 pub fn sync() -> Sync {
-    let Some(dir) = desktop_dir() else {
+    let Some(desktop) = find_desktop_install() else {
         return Sync::Ok;
     };
+    // Upstream v2.6.2+ (Rune shell) has no asar to patch; skip silently.
+    if !patchable(&desktop) {
+        return Sync::Ok;
+    }
+    let dir = desktop.dir;
     if desktop_running(&dir) {
         return Sync::Skip(
             "OpenCode Desktop is open; the change will be applied next time it closes.",
@@ -80,9 +86,13 @@ pub fn sync() -> Sync {
 /// Remove this app's wordmark and free-limit patch, leaving OpenCode's own
 /// files in place. Used by the uninstaller and `--desktop-restore`.
 pub fn restore() -> Sync {
-    let Some(dir) = desktop_dir() else {
+    let Some(desktop) = find_desktop_install() else {
         return Sync::Ok;
     };
+    if !patchable(&desktop) {
+        return Sync::Ok;
+    }
+    let dir = desktop.dir;
     if desktop_running(&dir) {
         return Sync::Skip(
             "OpenCode Desktop is open; the original look will come back next time it closes.",
@@ -107,27 +117,34 @@ pub fn restore() -> Sync {
     }
 }
 
+#[allow(dead_code)]
 pub fn desktop_dir() -> Option<PathBuf> {
-    let local = paths::local_app_data();
-    let candidates = [
-        local.join("Programs").join("ai.opencode.desktop"),
-        local.join("Programs").join("OpenCode"),
-        PathBuf::from(r"C:\Program Files\OpenCode"),
-        PathBuf::from(r"C:\Program Files\ai.opencode.desktop"),
-    ];
-    candidates.into_iter().find(|dir| {
-        dir.join("resources").join("app.asar").is_file() && dir.join("OpenCode.exe").is_file()
-    })
+    find_desktop_install().map(|desktop| desktop.dir)
 }
 
 /// Check that this Desktop install can be read before launching it, so a
 /// half-swapped or damaged install fails here with a clear message instead
 /// of a cryptic startup error inside OpenCode.
+///
+/// Electron installs are validated through their asar. Upstream v2.6.2+
+/// (Rune shell) has no asar — the launcher and its library just need to be
+/// present and readable.
 pub fn validate_install() -> Result<(), String> {
-    let Some(dir) = desktop_dir() else {
+    let Some(desktop) = find_desktop_install() else {
         return Err("OpenCode Desktop was not found on this computer.".into());
     };
-    let asar = dir.join("resources").join("app.asar");
+    if desktop.kind == DesktopKind::Rune {
+        let damaged = |err: String| {
+            format!(
+                "OpenCode Desktop files look damaged ({err}). Reinstall OpenCode Desktop, then try again."
+            )
+        };
+        for file in [&desktop.exe, &desktop.dir.join("opencode-desktop.dll")] {
+            std::fs::File::open(file).map_err(|err| damaged(err.to_string()))?;
+        }
+        return Ok(());
+    }
+    let asar = desktop.dir.join("resources").join("app.asar");
     inspect(&asar).map(|_| ()).map_err(|err| {
         format!(
             "OpenCode Desktop files look damaged ({err}). Reinstall OpenCode Desktop, then try again."
@@ -911,9 +928,9 @@ fn style_block() -> String {
 // ---------------------------------------------------------------------------
 // Desktop process / Electron fuse
 
-/// True while this install's `OpenCode.exe` is running. Matches the full image
-/// path, so the separate `opencode.exe` CLI never blocks a patch. When we
-/// can't tell, assume it is running.
+/// True while this install's Desktop launcher is running. Matches the full
+/// image path, so the separate `opencode.exe` CLI never blocks a patch. When
+/// we can't tell, assume it is running.
 #[cfg(windows)]
 fn desktop_running(dir: &Path) -> bool {
     use windows::Win32::Foundation::CloseHandle;
@@ -927,8 +944,12 @@ fn desktop_running(dir: &Path) -> bool {
     };
     use windows::core::PWSTR;
 
-    let target = std::fs::canonicalize(dir.join("OpenCode.exe"))
-        .unwrap_or_else(|_| dir.join("OpenCode.exe"));
+    let exe_name = if dir.join("opencode-desktop.exe").is_file() {
+        "opencode-desktop.exe"
+    } else {
+        "OpenCode.exe"
+    };
+    let target = std::fs::canonicalize(dir.join(exe_name)).unwrap_or_else(|_| dir.join(exe_name));
     let target = normalize_path(&target);
     let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
         Ok(handle) => handle,
@@ -947,7 +968,7 @@ fn desktop_running(dir: &Path) -> bool {
             .position(|ch| *ch == 0)
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
-        if name.eq_ignore_ascii_case("OpenCode.exe") {
+        if name.eq_ignore_ascii_case(exe_name) {
             // SAFETY: the process ID comes from the snapshot; the handle is closed below.
             if let Ok(process) = unsafe {
                 OpenProcess(
@@ -1213,7 +1234,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Manual check: `$env:OPENCODE_KEEPR_DESKTOP_TEST='<dir with the running OpenCode.exe>'`.
+    /// Manual check: `$env:OPENCODE_KEEPR_DESKTOP_TEST='<dir with the running Desktop launcher>'`.
     #[test]
     #[ignore = "needs OPENCODE_KEEPR_DESKTOP_TEST pointing at a running OpenCode Desktop"]
     fn live_desktop_is_detected() {

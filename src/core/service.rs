@@ -86,7 +86,7 @@ pub fn wire(enable: bool) -> Result<(), String> {
 
     let mut restarted = false;
     if let Some(cli) = opencode::find_cli()
-        && !is_desktop(&cli)
+        && !opencode::is_desktop_binary(&cli)
     {
         let proxy = proxy_url();
         if enable {
@@ -115,12 +115,6 @@ pub fn wire(enable: bool) -> Result<(), String> {
         kill_cli_daemons();
     }
     Ok(())
-}
-
-fn is_desktop(cli: &Path) -> bool {
-    cli.parent()
-        .map(|parent| parent.join("resources").join("app.asar").is_file())
-        .unwrap_or(false)
 }
 
 fn run(program: &Path, args: &[&str], seconds: u64) -> Option<bool> {

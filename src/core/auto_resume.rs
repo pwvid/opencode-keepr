@@ -265,7 +265,7 @@ fn resume_sessions_model(
         }
         return (0, vec!["OpenCode CLI not found".into()]);
     };
-    if is_desktop(&cli) {
+    if opencode::is_desktop_binary(&cli) {
         for sid in &targets {
             save_result(
                 sid,
@@ -362,12 +362,6 @@ fn resume_sessions_model(
             .ok();
     }
     (sent, notes)
-}
-
-fn is_desktop(cli: &Path) -> bool {
-    cli.parent()
-        .map(|parent| parent.join("resources").join("app.asar").is_file())
-        .unwrap_or(false)
 }
 
 /// End earlier `opencode run ... continue` processes: `opencode run` stays
@@ -609,7 +603,7 @@ pub fn resume_after_rotation_with_model(
     let Some(cli) = opencode::find_cli() else {
         return (0, "OpenCode CLI not found".into());
     };
-    if is_desktop(&cli) {
+    if opencode::is_desktop_binary(&cli) {
         return (0, "OpenCode Desktop was selected instead of the CLI".into());
     }
 

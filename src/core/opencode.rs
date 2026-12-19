@@ -7,29 +7,117 @@ use std::time::{Duration, Instant};
 
 use crate::core::{paths, service};
 
-pub fn find_desktop() -> Option<PathBuf> {
-    let local = paths::local_app_data();
-    let candidates = [
-        local
-            .join("Programs")
-            .join("ai.opencode.desktop")
-            .join("OpenCode.exe"),
-        local.join("Programs").join("OpenCode").join("OpenCode.exe"),
-        local.join("OpenCode").join("OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files\OpenCode\OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files\ai.opencode.desktop\OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\OpenCode\OpenCode.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\ai.opencode.desktop\OpenCode.exe"),
-    ];
-    candidates.into_iter().find(|path| is_desktop(path))
+/// A Desktop install keepr can launch. Older builds are Electron apps
+/// (`OpenCode.exe` next to `resources/app.asar`); upstream v2.6.2 onward is a
+/// Rune shell (`opencode-desktop.exe` launcher plus `opencode-desktop.dll`,
+/// renderer embedded, no asar). Explicit folders only: never glob
+/// `Programs/*`, that would also catch the separate "OpenCode Rune" app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopKind {
+    Electron,
+    Rune,
 }
 
-fn is_desktop(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .parent()
-            .map(|p| p.join("resources").join("app.asar").is_file())
-            .unwrap_or(false)
+#[derive(Debug, Clone)]
+pub struct Desktop {
+    pub dir: PathBuf,
+    pub exe: PathBuf,
+    pub kind: DesktopKind,
+}
+
+pub fn find_desktop() -> Option<PathBuf> {
+    find_desktop_install().map(|desktop| desktop.exe)
+}
+
+/// The first recognized upstream Desktop install, newest layout first.
+pub fn find_desktop_install() -> Option<Desktop> {
+    desktop_candidates()
+        .into_iter()
+        .find_map(|(dir, exe, kind)| {
+            (exe.is_file() && layout_ok(&dir, kind)).then_some(Desktop { dir, exe, kind })
+        })
+}
+
+/// Whether this install can be patched with the asar wordmark/banner patch.
+/// Only Electron installs have an asar; Rune installs are skipped gracefully.
+pub fn patchable(desktop: &Desktop) -> bool {
+    desktop.kind == DesktopKind::Electron
+        && desktop.dir.join("resources").join("app.asar").is_file()
+}
+
+/// True when `path` is a Desktop binary — a candidate exe itself, or a CLI
+/// sibling inside a recognized Desktop folder. Guards CLI resolution and
+/// auto-resume: the GUI launcher must never be run as the CLI.
+pub fn is_desktop_binary(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let in_candidate_folder = desktop_candidates().iter().any(|(dir, _, _)| dir == parent);
+    if name.eq_ignore_ascii_case("opencode-desktop.exe") {
+        return in_candidate_folder || layout_ok(parent, DesktopKind::Rune);
+    }
+    if name.eq_ignore_ascii_case("OpenCode.exe") {
+        return in_candidate_folder || layout_ok(parent, DesktopKind::Electron);
+    }
+    // CLI sibling (opencode-cli.exe) inside a Desktop folder.
+    name.eq_ignore_ascii_case("opencode-cli.exe") && in_candidate_folder
+}
+
+fn layout_ok(dir: &Path, kind: DesktopKind) -> bool {
+    match kind {
+        DesktopKind::Electron => dir.join("resources").join("app.asar").is_file(),
+        // Rune without its main library is a broken/half-swapped install.
+        DesktopKind::Rune => dir.join("opencode-desktop.dll").is_file(),
+    }
+}
+
+fn desktop_candidates() -> Vec<(PathBuf, PathBuf, DesktopKind)> {
+    let local = paths::local_app_data();
+    let folders: Vec<(PathBuf, DesktopKind)> = vec![
+        (local.join("Programs").join("OpenCode"), DesktopKind::Rune),
+        (
+            local.join("Programs").join("ai.opencode.desktop"),
+            DesktopKind::Electron,
+        ),
+        (
+            local.join("Programs").join("OpenCode"),
+            DesktopKind::Electron,
+        ),
+        (local.join("OpenCode"), DesktopKind::Electron),
+        (
+            PathBuf::from(r"C:\Program Files\OpenCode"),
+            DesktopKind::Rune,
+        ),
+        (
+            PathBuf::from(r"C:\Program Files\ai.opencode.desktop"),
+            DesktopKind::Electron,
+        ),
+        (
+            PathBuf::from(r"C:\Program Files\OpenCode"),
+            DesktopKind::Electron,
+        ),
+        (
+            PathBuf::from(r"C:\Program Files (x86)\OpenCode"),
+            DesktopKind::Electron,
+        ),
+        (
+            PathBuf::from(r"C:\Program Files (x86)\ai.opencode.desktop"),
+            DesktopKind::Electron,
+        ),
+    ];
+    folders
+        .into_iter()
+        .map(|(dir, kind)| {
+            let exe = match kind {
+                DesktopKind::Rune => dir.join("opencode-desktop.exe"),
+                DesktopKind::Electron => dir.join("OpenCode.exe"),
+            };
+            (dir, exe, kind)
+        })
+        .collect()
 }
 
 pub fn find_cli() -> Option<PathBuf> {
@@ -47,6 +135,11 @@ pub fn find_cli() -> Option<PathBuf> {
         .unwrap_or_else(|| home.join("AppData").join("Roaming"));
 
     let candidates = [
+        // Upstream v2.6.2+ (Rune shell) ships the CLI in the install root.
+        local
+            .join("Programs")
+            .join("OpenCode")
+            .join("opencode-cli.exe"),
         local
             .join("Programs")
             .join("ai.opencode.desktop")
@@ -101,16 +194,17 @@ fn cli_candidate(path: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }
-    if path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.eq_ignore_ascii_case("opencode.exe"))
-        .unwrap_or(false)
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    // The Desktop launchers are GUI binaries; running one as the CLI would
+    // open a second window and never return. Prefer the sibling CLI.
+    if name.eq_ignore_ascii_case("opencode.exe")
+        || name.eq_ignore_ascii_case("opencode-desktop.exe")
     {
         let sibling = path.with_file_name("opencode-cli.exe");
         if sibling.is_file() && usable(&sibling) {
             return Some(sibling);
         }
+        return None;
     }
     usable(path).then(|| path.to_path_buf())
 }
@@ -302,5 +396,70 @@ mod tests {
         let command = desktop_command(Path::new(r"C:\OpenCode\OpenCode.exe"), None);
         assert_eq!(command.get_args().count(), 0);
         assert_eq!(command.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn rune_install_without_asar_is_detected() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-keepr-rune-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("opencode-desktop.exe");
+        std::fs::write(&exe, []).unwrap();
+        std::fs::write(dir.join("opencode-desktop.dll"), []).unwrap();
+        let desktop = Desktop {
+            dir: dir.clone(),
+            exe: exe.clone(),
+            kind: DesktopKind::Rune,
+        };
+        assert!(layout_ok(&dir, DesktopKind::Rune));
+        assert!(is_desktop_binary(&exe));
+        assert!(!patchable(&desktop));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn electron_install_with_asar_stays_patchable() {
+        let dir = std::env::temp_dir().join(format!(
+            "opencode-keepr-electron-detect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let resources = dir.join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let exe = dir.join("OpenCode.exe");
+        std::fs::write(&exe, []).unwrap();
+        std::fs::write(resources.join("app.asar"), []).unwrap();
+        let desktop = Desktop {
+            dir: dir.clone(),
+            exe,
+            kind: DesktopKind::Electron,
+        };
+        assert!(layout_ok(&dir, DesktopKind::Electron));
+        assert!(patchable(&desktop));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separate_rune_app_folder_is_not_upstream_desktop() {
+        // `Programs\OpenCode Rune` is a different app; it must never match.
+        let dir = PathBuf::from(r"C:\Users\USER\AppData\Local\Programs\OpenCode Rune");
+        assert!(!desktop_candidates().iter().any(|(d, _, _)| d == &dir));
+    }
+
+    #[test]
+    fn desktop_launcher_is_never_a_cli() {
+        let dir =
+            std::env::temp_dir().join(format!("opencode-keepr-cli-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("opencode-desktop.exe");
+        std::fs::write(&launcher, []).unwrap();
+        assert!(cli_candidate(&launcher).is_none());
+        let cli = dir.join("opencode-cli.exe");
+        std::fs::write(&cli, []).unwrap();
+        assert_eq!(cli_candidate(&launcher), Some(cli.clone()));
+        assert!(cli_candidate(&cli).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
