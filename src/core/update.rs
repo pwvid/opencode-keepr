@@ -3,7 +3,8 @@
 //! swap it in with a short PowerShell helper (the running exe cannot replace
 //! itself). The helper waits for this process to exit, stops the sign-in
 //! tasks and workers, copies the new binary over the installed one (keeping
-//! a `.bak` for rollback), and starts the tasks again.
+//! a `.bak` for rollback), starts the tasks again, and relaunches the app
+//! so the user lands back in the new version instead of a closed window.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -62,13 +63,32 @@ fn version_parts(version: &str) -> Vec<u64> {
         .strip_prefix("opencode-keepr-")
         .unwrap_or(version)
         .trim_start_matches('v');
-    version
+    // A build suffix (`2.0.2-b1`) counts beyond its base release: append the
+    // suffix's trailing number as one extra component, so `2.0.2-b1` > `2.0.2`
+    // but stays below `2.0.3`. A suffix without digits adds 0 (equal to base).
+    let (main, suffix) = match version.split_once('-') {
+        Some((main, suffix)) => (main, Some(suffix)),
+        None => (version, None),
+    };
+    let mut parts: Vec<u64> = main
         .split('.')
         .map(|part| {
             let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
             digits.parse().unwrap_or(0)
         })
-        .collect()
+        .collect();
+    if let Some(suffix) = suffix {
+        let trailing: String = suffix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        parts.push(trailing.parse().unwrap_or(0));
+    }
+    parts
 }
 
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
@@ -290,13 +310,16 @@ if ($ok) {
  }
 }
 Remove-Item -Path $LockPath -Force -ErrorAction SilentlyContinue
-if ($ok) { exit 0 } else { exit 1 }
+if ($ok) {
+ try { Start-Process -FilePath $Dest -ErrorAction Stop } catch { Write-Host "relaunch failed: $_" }
+ exit 0
+} else { exit 1 }
 "#;
 
 /// Stage the swap: write the helper script and launch it detached. This
 /// process is expected to exit right after; the script waits for it,
 /// stops the tasks/workers, swaps the binary (with rollback), restarts
-/// the tasks and clears the update lock.
+/// the tasks, clears the update lock and relaunches the app.
 pub fn apply_update(downloaded: &Path, dest: &Path) -> Result<(), String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir)
@@ -415,6 +438,12 @@ mod tests {
         assert_eq!(compare_versions("v1.0.9", "1.1.0"), Ordering::Less);
         assert!(is_newer("opencode-keepr-v1.2.0", "1.1.0"));
         assert!(!is_newer("1.1", "1.1.0"));
+        // Build suffixes sit above their base release, below the next patch.
+        assert!(is_newer("2.0.2-b1", "2.0.2"));
+        assert!(is_newer("opencode-keepr-v2.0.2-b2", "2.0.2-b1"));
+        assert!(is_newer("2.0.3", "2.0.2-b1"));
+        assert!(!is_newer("2.0.2-b1", "2.0.2-b1"));
+        assert!(!is_newer("2.0.2-b1", "2.0.3"));
     }
 
     #[test]
@@ -443,6 +472,9 @@ mod tests {
         );
         assert!(info_from_tag("opencode-keepr-v1.3.2", "1.3.2").is_none());
         assert!(info_from_tag("", "1.3.2").is_none());
+        // A build-suffix release is offered to installs of its base release.
+        let build = info_from_tag("opencode-keepr-v2.0.2-b1", "2.0.2").unwrap();
+        assert_eq!(build.version, "2.0.2-b1");
     }
 
     #[test]

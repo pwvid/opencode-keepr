@@ -122,7 +122,7 @@ fn self_update() -> u8 {
                     match core::update::apply_update(&path, &dest) {
                         Ok(()) => {
                             out.line(
-                                "update staged; the app will close and swap in the new binary",
+                                "update staged; the app will close, swap in the new binary and reopen",
                             );
                             0
                         }

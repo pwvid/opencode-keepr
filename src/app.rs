@@ -332,7 +332,7 @@ impl KeeprApp {
                                 .map(|info| info.version.clone())
                                 .unwrap_or_else(|| "the new version".to_string());
                             self.notice(format!(
-                                "Updating to opencode-keepr {version}; the app will close now."
+                                "Updating to opencode-keepr {version}; the app will close and reopen with the new version."
                             ));
                             self.allow_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1087,7 +1087,7 @@ impl KeeprApp {
                 ui.label(RichText::new("keepr").size(18.0).color(ACCENT));
             });
             ui.label(
-                RichText::new(format!("v{VERSION} · native"))
+                RichText::new(format!("v{VERSION} · by latiefahmad"))
                     .size(10.0)
                     .color(DIM),
             );

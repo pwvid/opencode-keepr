@@ -2,6 +2,21 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.2-b1] - 2026-12-20
+
+### Fixed
+- **The app reopens after a successful update.** The swap helper now
+  relaunches the new binary once it is in place (and the update lock is
+  cleared) instead of only restarting the background tasks and leaving
+  the window closed. Applies to both Settings > Install update and
+  `--self-update`.
+- **Build suffixes compare newer than their base release.**
+  `2.0.2-b1` is now correctly offered as an update to `2.0.2` installs
+  (it previously compared equal), while staying below `2.0.3`.
+
+### Changed
+- The sidebar header now reads `v2.0.2-b1 · by latiefahmad`.
+
 ## [2.0.2] - 2026-12-19
 
 ### Fixed
