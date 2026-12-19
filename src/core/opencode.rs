@@ -45,9 +45,10 @@ pub fn patchable(desktop: &Desktop) -> bool {
         && desktop.dir.join("resources").join("app.asar").is_file()
 }
 
-/// True when `path` is a Desktop binary — a candidate exe itself, or a CLI
-/// sibling inside a recognized Desktop folder. Guards CLI resolution and
-/// auto-resume: the GUI launcher must never be run as the CLI.
+/// True when `path` is a Desktop GUI launcher (a candidate exe itself).
+/// Guards CLI resolution and auto-resume: the GUI launcher must never be
+/// run as the CLI. The `opencode-cli.exe` sibling inside a Desktop folder
+/// is the real CLI both callers need, so it is deliberately not flagged.
 pub fn is_desktop_binary(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -62,8 +63,7 @@ pub fn is_desktop_binary(path: &Path) -> bool {
     if name.eq_ignore_ascii_case("OpenCode.exe") {
         return in_candidate_folder || layout_ok(parent, DesktopKind::Electron);
     }
-    // CLI sibling (opencode-cli.exe) inside a Desktop folder.
-    name.eq_ignore_ascii_case("opencode-cli.exe") && in_candidate_folder
+    false
 }
 
 fn layout_ok(dir: &Path, kind: DesktopKind) -> bool {
@@ -461,5 +461,18 @@ mod tests {
         assert_eq!(cli_candidate(&launcher), Some(cli.clone()));
         assert!(cli_candidate(&cli).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_root_cli_sibling_is_not_a_desktop_binary() {
+        // `find_cli()` returns the Rune install-root `opencode-cli.exe`
+        // first; auto-resume and service wiring must accept it as the CLI
+        // instead of bailing out with "Desktop was selected instead".
+        let folder = paths::local_app_data().join("Programs").join("OpenCode");
+        let cli = folder.join("opencode-cli.exe");
+        assert!(!is_desktop_binary(&cli));
+        // The GUI launchers next to it are still flagged.
+        assert!(is_desktop_binary(&folder.join("opencode-desktop.exe")));
+        assert!(is_desktop_binary(&folder.join("OpenCode.exe")));
     }
 }

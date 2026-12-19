@@ -2,6 +2,19 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.3] - 2026-12-20
+
+### Fixed
+- **Auto-resume works on the Rune desktop again.** Since the v2.0.1
+  layout sync, `find_cli()` returns the install-root `opencode-cli.exe`,
+  but `is_desktop_binary()` classified every `opencode-cli.exe` inside a
+  Desktop folder as a desktop binary — so auto-resume bailed with
+  "OpenCode Desktop was selected instead of the CLI" on every attempt
+  and chats were never continued automatically after an IP rotation
+  (the same check also kept `service set env` from using that CLI). The
+  CLI sibling is the real CLI and is no longer flagged; only the GUI
+  launchers are.
+
 ## [2.0.2-b1] - 2026-12-20
 
 ### Fixed
