@@ -1,60 +1,54 @@
-# Last update — opencode-keepr v2.0.2-b1 (2026-12-20)
+# Last update — opencode-keepr v2.0.3 (2026-12-20)
 
-Pekerjaan terakhir yang dilakukan: aplikasi kini terbuka lagi otomatis
-setelah self-update berhasil, dan dirilis sebagai **v2.0.2-b1** (build
-kedua di atas 2.0.2). Header sidebar sekarang membaca
-`v2.0.2-b1 · by latiefahmad`.
+Pekerjaan terakhir yang dilakukan: auto-resume diperbaiki untuk
+OpenCode Desktop layout Rune, dirilis sebagai **v2.0.3** (bump patch
+biasa, tanpa sufiks — checker versi lama dapat membacanya dari semua
+jalur 2.0.1/2.0.2/2.0.2-b1). Perilaku v2.0.2-b1 lainnya (proxy
+fail-closed, UI jujur di Rune, reopen setelah update) tidak berubah.
 
-- Commit: `ab54bb7` — "Reopen app after self-update, bump to v2.0.2-b1"
-- Tag: `opencode-keepr-v2.0.2-b1`
-- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.2-b1
+- Commit: `665ca1d` — "Fix auto-resume CLI detection on Rune, bump to v2.0.3"
+- Tag: `opencode-keepr-v2.0.3`
+- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.3
 
 ## Masalah
 
-Setelah update dari Settings atau `--self-update` berhasil, helper swap
-hanya menukar binary dan men-restart task Keeper/Guard — jendela aplikasi
-tetap tertutup dan versi baru tidak pernah terbuka. Selain itu,
-perbandingan versi memperlakukan `2.0.2-b1` sama dengan `2.0.2`,
-sehingga build bersufiks tidak akan ditawarkan sebagai update ke
-install 2.0.2.
+Sejak sinkronisasi layout Rune di v2.0.1, `find_cli()` mengembalikan
+`opencode-cli.exe` di root install tetapi `is_desktop_binary()`
+menandainya sebagai desktop binary, sehingga auto-resume selalu gagal
+dengan "OpenCode Desktop was selected instead of the CLI" — chat tidak
+pernah ter-continue otomatis setelah rotasi IP (terlihat berulang di
+guard.log, mis. hop #77–#80 pada 2026-12-20). Pemeriksaan yang sama
+juga mencegah `service set env` memakai CLI tersebut.
 
 ## Perubahan
 
-- `src/core/update.rs` — `APPLY_SCRIPT` kini me-`Start-Process` binary
-  baru setelah lock update dibersihkan (hanya bila copy sukses; gagal
-  copy tetap rollback ke `.bak` tanpa relaunch). Berlaku untuk update
-  dari GUI maupun `--self-update` karena memakai script yang sama.
-  `version_parts()` memperlakukan sufiks build (`-b1`) sebagai komponen
-  ekstra di atas rilis dasar: `2.0.2-b1 > 2.0.2` dan `< 2.0.3`.
-- `src/app.rs` — notice update berbunyi "the app will close and reopen
-  with the new version"; header sidebar `v{VERSION} · by latiefahmad`.
-- `src/main.rs` — pesan CLI `--self-update` diselaraskan.
-- `Cargo.toml`/`Cargo.lock` — versi `2.0.2-b1`; `CHANGELOG.md` entri
-  2.0.2-b1. Catatan rilis GitHub berisi ringkasan changelog yang sama
-  dan terverifikasi bukan prerelease (`/releases/latest` menunjuk b1).
+- `src/core/opencode.rs` — klausa CLI-sibling dihapus dari
+  `is_desktop_binary()`; hanya GUI launcher (`opencode-desktop.exe`,
+  `OpenCode.exe`) yang ditolak. `cli_candidate()` tetap menolak nama
+  GUI dan tetap memilih sibling CLI.
+- `Cargo.toml`/`Cargo.lock` — versi `2.0.3`; `CHANGELOG.md` entri
+  2.0.3. Catatan rilis GitHub berisi ringkasan changelog yang sama;
+  rilis bukan prerelease dan `/releases/latest` menunjuk v2.0.3.
 
 ## Verifikasi
 
-- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (63 lolos,
-  4 ignored — termasuk kasus sufiks build di `compares_versions` dan
-  `info_from_tag`), `cargo build --release` bersih; binary melaporkan
-  `opencode-keepr 2.0.2-b1`.
-- Script swap diekstrak dari binary dan dijalankan persis seperti
-  produksi dengan dest temp: parse PowerShell bersih, exit 0, backup
-  `.bak` dibuat, lock dibersihkan, dan proses GUI baru bangkit dari
-  binary hasil swap. Install utama tidak tersentuh dan tetap sehat
-  (proxy `warp=on` setelah simulasi).
+- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (64 lolos,
+  4 ignored — termasuk test baru `install_root_cli_sibling_is_not_a_desktop_binary`),
+  `cargo build --release` bersih; binary melaporkan
+  `opencode-keepr 2.0.3`.
+- Binary rilis: `--doctor` exit 0.
 - Release CI sukses; SHA-256 asset terverifikasi cocok dengan
-  `SHA256SUMS.txt` (`f8374c8e…2f75`).
+  `SHA256SUMS.txt` (`2ea2b6b1…5188`).
 
 ## Belum dilakukan
 
-- Relaunch otomatis baru aktif untuk update **dari** b1 ke depannya:
-  script yang berjalan adalah milik binary lama saat update, jadi
-  update menuju b1 (mis. dari 2.0.1 terinstall) masih menutup tanpa
-  membuka lagi. Sekali b1 terinstall, update berikutnya akan membukanya.
-- Install 2.0.2 tidak akan ditawari b1 oleh pemeriksa update lama
-  (perbandingan lama menganggap keduanya sama); install 2.0.1 ke atas
-  tetap menerima b1 lewat `/releases/latest`.
-- Binary terinstall lokal masih 2.0.1; ambil 2.0.2-b1 via
-  `opencode-keepr --self-update` bila diinginkan.
+- Perilaku live auto-resume belum diamati sampai wall berikutnya;
+  verifikasi kali ini level kode + unit test. Pada wall berikutnya
+  guard.log seharusnya menunjukkan continue terkirim, bukan bail.
+- Pool egress WARP yang jenuh (banyak prefix /64 terbakar sampai reset
+  harian) di luar kendali kode — itu yang membuat limit datang lagi
+  belakangan ini, sekarang chat akan ter-continue sendiri setelah hop
+  berhasil.
+- Binary terinstall lokal masih 2.0.2-b1 (Downloads) / 2.0.2 (bin);
+  ambil 2.0.3 via `opencode-keepr --self-update` dari b1, atau
+  download manual dari 2.0.2 seperti biasa.
