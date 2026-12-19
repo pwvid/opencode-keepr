@@ -1,54 +1,64 @@
-# Last update — opencode-keepr v2.0.1 (2026-12-19)
+# Last update — opencode-keepr v2.0.2 (2026-12-19)
 
-Pekerjaan terakhir yang dilakukan: perbaikan deteksi OpenCode Desktop untuk
-layout upstream terbaru, dirilis sebagai **v2.0.1**.
+Pekerjaan terakhir yang dilakukan: jalur proxy WARP dibuat fail-closed di
+kedua scope dan tampilan Settings dibuat jujur di install Rune, dirilis
+sebagai **v2.0.2**. Wordmark di Rune tetap tidak didukung (keputusan
+pemilik proyek: jalur plugin ditunda/dibatalkan).
 
-- Commit: `6bf4248` — "Detect upstream OpenCode Desktop v2.6.2 (Rune shell layout)"
-- Tag: `opencode-keepr-v2.0.1`
-- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.1
+- Commit: `632004f` — "Fail closed proxy fallbacks and fix brand UI on Rune, bump to v2.0.2"
+- Tag: `opencode-keepr-v2.0.2`
+- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.2
 
 ## Masalah
 
-OpenCode upstream v2.6.2 mengganti Desktop Electron
-(`OpenCode.exe` + `resources\app.asar`) dengan shell baru
-(`Programs\OpenCode\opencode-desktop.exe` + `opencode-desktop.dll`, CLI di
-root install, tanpa asar). opencode-keepr 2.0.0 hanya mengenal layout lama,
-sehingga Launch Desktop dan shim `opencode-desktop` melaporkan
-"OpenCode Desktop was not found on this computer." padahal Desktop terpasang.
+1. Di App-Only, host non-`opencode.ai/.com` jatuh ke koneksi direct (IP
+   asli) bila SOCKS WARP down; di Whole-PC/TUN, socket yang gagal di-pin
+   ke adapter WARP juga jatuh ke direct untuk host OpenCode.
+2. Guard anti-bocor hanya berlaku bila trace terakhir membuktikan leak
+   dalam 120 detik; record basi lolos tanpa bukti apa pun.
+3. Toggle wordmark dan hide free-limit card di Settings tampak berfungsi
+   di Rune, padahal patch-nya no-op senyap dan notice-nya menyesatkan
+   ("already up to date"). Semua notice (termasuk error) tampil sama
+   persis dan hilang dalam 6 detik; switch tidak bisa dioperasikan dari
+   keyboard.
 
 ## Perubahan
 
-- `src/core/opencode.rs` — satu helper deteksi bersama
-  (`find_desktop_install`, `DesktopKind`, `patchable`, `is_desktop_binary`):
-  mengenali layout Rune baru dan install Electron lama, tidak pernah
-  cocok dengan folder aplikasi terpisah `Programs\OpenCode Rune`, dan
-  launcher GUI tidak pernah lolos sebagai CLI. `find_cli()` kini juga
-  mengenal `Programs\OpenCode\opencode-cli.exe` di root install.
-- `src/desktop_brand.rs` — `validate_install()` membedakan Electron (cek
-  asar) vs Rune (cek exe/dll terbaca); patch wordmark/kartu free-limit
-  menjadi no-op senyap di install Rune; `desktop_running()` cocokkan juga
-  `opencode-desktop.exe`.
-- `src/core/service.rs`, `src/core/auto_resume.rs` — guard duplikat
-  asar-only diganti helper bersama `is_desktop_binary`.
-
-## Adopsi dari opencode-infinite 2.67.0
-
-- Sync layout upstream v2.6.2 diadopsi (inti pekerjaan di atas).
-- Classical TLS fallback (!133) tidak relevan: proxy keepr passthrough
-  CONNECT (TLS end-to-end di client), trace/update memakai `curl.exe`.
-- Auto prompt toggle dilewati (fitur tidak ada di keepr). Item 2.65–2.66.1
-  (fallback model, fail-closed) sudah ada; sisanya arsitektur berbeda.
+- `src/proxy.rs` — `open_upstream` fail-closed untuk semua host
+  non-loopback di kedua scope; keputusan rute diekstrak ke
+  `route_decision()` murni (SOCKS → pinned → FailClosed). Gate baru:
+  wajib ada trace keeper segar (≤120 dtk, `warp=on/plus`) sebelum trafik
+  dikirim, dengan satu kali refresh sinkron `warp::egress_ip(scope, 10)`
+  bila hilang/basi. Saat keeper di-pause, gate lama (blokir hanya bila
+  terbukti leak) yang berlaku.
+- `src/core/egress.rs` — `path_proven()` + helper murni `proven()`.
+- `src/desktop_brand.rs` — varian `Sync::Unsupported` untuk install Rune
+  (sebelumnya `Ok` senyap); `keeper.rs`, `main.rs`, `app.rs` menangani
+  varian ini.
+- `src/monitor.rs` — `Snapshot` membawa `desktop_kind`.
+- `src/app.rs` — switch brand di-disable di Rune (atau bila Desktop tak
+  ditemukan) dengan penjelasan; notice error berwarna RED dan bertahan
+  15 dtk (info tetap MUTED 6 dtk) lewat `UiEvent::NoticeError`;
+  switch custom mendukung fokus Tab, Space/Enter, ring fokus, dan state
+  disabled. Render GUI lain tidak berubah.
 
 ## Verifikasi
 
-- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (59 lolos, 4 ignored),
-  `cargo build --release` bersih.
-- `--doctor`, `--desktop-sync`, `--desktop-restore` exit 0 pada layout baru.
+- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (63 lolos,
+  4 ignored — termasuk test matriks `route_decision`, `proven`, expiry
+  notice, dan toggle switch), `cargo build --release` bersih.
+- Live smoke test proxy (`--ignored`) lolos, termasuk jalur refresh
+  deterministik: record trace dihapus di `LOCALAPPDATA` temp, proxy
+  me-refresh sendiri, menulis `warp=on`, lalu tembus.
+- Binary rilis: `--desktop-sync`/`--desktop-restore` melaporkan
+  Unsupported dengan benar di install Rune (exit 0), `--doctor` exit 0.
 - Release CI sukses; SHA-256 asset terverifikasi cocok dengan
-  `SHA256SUMS.txt` (`b451687d…ceb812c`).
+  `SHA256SUMS.txt` (`9aecaa23…f39179`). Catatan rilis GitHub berisi
+  ringkasan CHANGELOG 2.0.2.
 
 ## Belum dilakukan
 
-- Launch Desktop end-to-end dari GUI belum diuji manual.
-- Binary terinstall lokal masih 2.0.0; ambil 2.0.1 via
-  `opencode-keepr --self-update`.
+- Scope Whole-PC/TUN belum di-switch live untuk pengujian langsung;
+  cabangnya terverifikasi lewat matriks keputusan + kode.
+- Binary terinstall lokal masih 2.0.1; ambil 2.0.2 via
+  `opencode-keepr --self-update` bila diinginkan.
