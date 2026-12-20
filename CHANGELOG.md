@@ -2,6 +2,17 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.5] - 2026-12-20
+
+### Changed
+- **One place to launch OpenCode.** The Setup tab's "Start OpenCode"
+  card duplicated the Status tab's Launch Desktop / Launch CLI buttons
+  exactly (same handlers; the "protected" wording was wrong whenever
+  protection was off), so the card is removed. The
+  "Stop OpenCode backend" button (new in 2.0.4) moves with them: the
+  Status action row is now Launch Desktop | Launch CLI |
+  Stop OpenCode backend | Get a new IP.
+
 ## [2.0.4] - 2026-12-20
 
 ### Added

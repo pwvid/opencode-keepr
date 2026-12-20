@@ -928,33 +928,6 @@ impl KeeprApp {
                 check_row(ui, check);
             }
         });
-
-        ui.add_space(16.0);
-
-        card(ui, |ui| {
-            section_title(ui, "Start OpenCode");
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "Launching from here passes the local proxy on the command line, so Desktop is \
-                     protected immediately instead of on the next service restart.",
-                )
-                .size(12.0)
-                .color(MUTED),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if primary_button(ui, "Launch protected Desktop").clicked() {
-                    self.launch_desktop();
-                }
-                if secondary_button(ui, "Launch protected CLI").clicked() {
-                    self.launch_cli();
-                }
-                if secondary_button(ui, "Stop OpenCode backend").clicked() {
-                    self.stop_backend();
-                }
-            });
-        });
     }
 
     fn troubleshoot_tab(&mut self, ui: &mut egui::Ui) {
@@ -1337,7 +1310,7 @@ impl KeeprApp {
 
         ui.add_space(16.0);
 
-        ui.columns(3, |cols| {
+        ui.columns(4, |cols| {
             let width = cols[0].available_width();
             if primary_button_sized(&mut cols[0], "Launch Desktop", width).clicked() {
                 self.launch_desktop();
@@ -1345,7 +1318,10 @@ impl KeeprApp {
             if secondary_button_sized(&mut cols[1], "Launch CLI", width).clicked() {
                 self.launch_cli();
             }
-            if secondary_button_sized(&mut cols[2], "Get a new IP", width).clicked() {
+            if secondary_button_sized(&mut cols[2], "Stop OpenCode backend", width).clicked() {
+                self.stop_backend();
+            }
+            if secondary_button_sized(&mut cols[3], "Get a new IP", width).clicked() {
                 self.hop();
             }
         });
