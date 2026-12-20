@@ -2,6 +2,18 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.4] - 2026-12-20
+
+### Added
+- **"Stop OpenCode backend" button (Setup tab) and `--stop-backend`
+  flag.** Both OpenCode Desktop builds share one background service
+  (`serve --service` on `service.json`'s port), so switching between
+  them meant hunting the backend down in Task Manager. This stops it
+  gracefully via the official `service stop` (falling back to ending
+  the owning `opencode-cli` process only if the port stays busy) and
+  reports success only once the port is actually free. The keepr
+  proxy (41987) is never touched.
+
 ## [2.0.3] - 2026-12-20
 
 ### Fixed

@@ -165,6 +165,7 @@ struct KeeprApp {
     log_text: String,
     log_refreshed: Instant,
     hop_running: bool,
+    backend_stop_running: bool,
     setup_running: bool,
     update_info: Option<update::UpdateInfo>,
     update_busy: bool,
@@ -236,6 +237,7 @@ impl KeeprApp {
             log_text: String::new(),
             log_refreshed: Instant::now(),
             hop_running: false,
+            backend_stop_running: false,
             setup_running: false,
             update_info: None,
             update_busy: false,
@@ -295,10 +297,12 @@ impl KeeprApp {
                 }
                 UiEvent::Notice(text) => {
                     self.update_busy = false;
+                    self.backend_stop_running = false;
                     self.notice(text);
                 }
                 UiEvent::NoticeError(text) => {
                     self.update_busy = false;
+                    self.backend_stop_running = false;
                     self.setup_running = false;
                     self.hop_running = false;
                     self.notice_error(text);
@@ -653,6 +657,31 @@ impl KeeprApp {
         });
     }
 
+    fn stop_backend(&mut self) {
+        if self.backend_stop_running {
+            self.notice("Already stopping the OpenCode backend…");
+            return;
+        }
+        if self.setup_running || self.hop_running || update::is_updating() {
+            self.notice("Wait for the current action to finish first.");
+            return;
+        }
+        self.backend_stop_running = true;
+        self.notice("Stopping the OpenCode backend…");
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let event = match service::stop_backend() {
+                Ok(message) => UiEvent::Notice(message),
+                Err(err) => {
+                    UiEvent::NoticeError(format!("Couldn't stop the OpenCode backend: {err}"))
+                }
+            };
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+
     fn check_for_updates(&mut self) {
         if self.update_busy {
             self.notice("An update check or download is already running.");
@@ -920,6 +949,9 @@ impl KeeprApp {
                 }
                 if secondary_button(ui, "Launch protected CLI").clicked() {
                     self.launch_cli();
+                }
+                if secondary_button(ui, "Stop OpenCode backend").clicked() {
+                    self.stop_backend();
                 }
             });
         });

@@ -48,6 +48,7 @@ fn main() -> ExitCode {
         Some("--self-update") => self_update(),
         Some("--desktop-sync") => desktop_sync(),
         Some("--desktop-restore") => desktop_restore(),
+        Some("--stop-backend") => stop_backend(),
         Some("--worker") => worker(args.get(1).map(String::as_str)),
         Some("--hop") => hop(),
         Some("--lane") => lane::run(&args[1..]),
@@ -77,6 +78,7 @@ fn help_text() -> String {
            opencode-keepr --doctor         check the environment\n\
            opencode-keepr --check-update   check for a newer release\n\
            opencode-keepr --self-update    download, verify and install the latest release\n\
+           opencode-keepr --stop-backend   stop the shared OpenCode backend service\n\
            opencode-keepr --version        print the version\n",
         env!("CARGO_PKG_VERSION")
     )
@@ -286,6 +288,20 @@ fn desktop_restore() -> u8 {
         }
         desktop_brand::Sync::Failed(err) => {
             out.line(format!("Couldn't restore OpenCode Desktop: {err}"));
+            1
+        }
+    }
+}
+
+fn stop_backend() -> u8 {
+    let mut out = cli::Console::open();
+    match core::service::stop_backend() {
+        Ok(message) => {
+            out.line(message);
+            0
+        }
+        Err(err) => {
+            out.line(format!("couldn't stop the OpenCode backend: {err}"));
             1
         }
     }
