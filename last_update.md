@@ -1,48 +1,56 @@
-# Last update — opencode-keepr v2.0.9 (2026-12-28)
+# Last update — opencode-keepr v2.0.10 (2026-12-29)
 
-Pekerjaan terakhir yang dilakukan: status dashboard tidak lagi
-macet di "Fixing the free limit" karena chat uji IP probe yang
-terarsip, dirilis sebagai **v2.0.9**.
+Pekerjaan terakhir yang dilakukan: keeper duplikat tidak bisa lagi
+berjalan berdampingan (mutex `Global\` + exit bersih bila port
+sudah dipegang keepr lain), dirilis sebagai **v2.0.10**.
 
-- Commit: `6d38f6a` — "Exclude archived chats from pending so dashboard clears, bump to v2.0.9"
-- Tag: `opencode-keepr-v2.0.9`
-- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.9
+- Commit: `0c3bb5d` — "Use Global mutex namespace and exit duplicate keeper cleanly, bump to v2.0.10"
+- Tag: `opencode-keepr-v2.0.10`
+- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.10
 
 ## Masalah
 
-Headline dashboard menyala selama `pending_count() > 0`. Chat uji
-probe yang terarsip (`ses_d442…`, "opencode-keepr · IP test") masuk
-pending lewat scan wall saat probe pertamanya kena limit, dan
-tidak ada jalur yang mengeluarkannya — `dispatch_auto_resume`
-hanya menghapus sesi dari daftar resume-nya. Akibatnya dashboard
-tetap amber "Fixing the free limit" padahal chat user sudah
-ter-resume dan bisa dipakai.
+Di komputer lain, dua keeper berjalan bersamaan: yang satu
+mengikat port 41987, yang lain loop `service proxy bind failed …
+os error 10048 (retrying)` tiap 3 detik dan keduanya mengeksekusi
+repair WARP (`isolated tunnel disconnected — rotating keys &
+reconnecting` beruntun) — terlihat seperti WARP connect/disconnect
+berulang. Akarnya: mutex worker memakai namespace `Local\` yang
+per-session, jadi keeper dari scheduled task dan dari GUI tidak
+saling melihat.
 
 ## Perubahan
 
-- `src/guard.rs` — `add_pending()` menyaring sesi arsip (termasuk
-  chat uji) sebelum mencatat, dan membuang entri pending yang
-  belakangan terarsip dari state lama.
-- `src/core/state.rs` — `pending_count()` hanya menghitung sesi
-  non-arsip, jadi dashboard bersih segera setelah update tanpa
-  menunggu guard menulis ulang state. Ditambah test filter murni.
-- `Cargo.toml`/`Cargo.lock` — versi `2.0.9`; `CHANGELOG.md` entri
-  2.0.9. Catatan rilis GitHub berisi ringkasan yang sama; bukan
-  prerelease dan `/releases/latest` menunjuk v2.0.9.
+- `src/core/mutex.rs` — Nama mutex `Local\` → `Global\` untuk
+  acquire dan probe, sehingga deteksi single-instance berlaku
+  lintas session. Terverifikasi privilege create-global tersedia
+  untuk user interaktif standar.
+- `src/keeper.rs` — Supervisor proxy: bila bind gagal dan port
+  41987 sudah dipegang proses `opencode-keepr` lain, keeper
+  duplikat menulis satu baris log lalu **exit**, bukan loop retry.
+  Port yang dipegang proses asing tetap di-retry seperti sebelumnya.
+- `Cargo.toml`/`Cargo.lock` — versi `2.0.10`; `CHANGELOG.md` entri
+  2.0.10. Catatan rilis GitHub berisi ringkasan yang sama; bukan
+  prerelease dan `/releases/latest` menunjuk v2.0.10.
 
 ## Verifikasi
 
 - `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (70 lolos,
   4 ignored), `cargo build --release` bersih; binary melaporkan
-  `opencode-keepr 2.0.9`.
+  `opencode-keepr 2.0.10`.
+- Uji live: keeper kedua (2.0.10) yang dijalankan manual di mesin
+  yang keeper utamanya hidup langsung exit 0 dalam <1 detik tanpa
+  bind/repair — ditolak mutex Global dengan benar.
 - Release CI sukses; SHA-256 asset terverifikasi cocok dengan
-  `SHA256SUMS.txt` (`d2fd177c…f1d9`).
-- **Verifikasi live tertunda**: setelah self-update ke 2.0.9,
-  dashboard harus menunjukkan "Everything is working" (hijau)
-  begitu tidak ada wall sungguhan yang pending — entri chat uji
-  lama di state langsung terabaikan oleh `pending_count()` baru.
+  `SHA256SUMS.txt` (`2bab61f6…b392`).
+- **Transisi namespace butuh satu restart bersih**: keeper lama
+  2.0.9 masih memegang mutex `Local\` lamanya sampai prosesnya
+  mati; sampai itu terjadi kedua versi sementara masih bisa hidup
+  berdampingan. Matikan GUI+worker lama sepenuhnya, lalu buka
+  2.0.10 — sejak itu hanya satu namespace yang dipakai semua start.
 
 ## Belum dilakukan
 
-- Binary terinstall lokal masih 2.0.8; ambil 2.0.9 via
-  `opencode-keepr --self-update` bila diinginkan.
+- Binary terinstall lokal masih 2.0.9; ambil 2.0.10 via
+  `opencode-keepr --self-update`, lalu lakukan restart bersih
+  GUI+task keeper seperti di atas.
