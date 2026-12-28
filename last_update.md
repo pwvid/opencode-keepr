@@ -1,61 +1,48 @@
-# Last update — opencode-keepr v2.0.8 (2026-12-28)
+# Last update — opencode-keepr v2.0.9 (2026-12-28)
 
-Pekerjaan terakhir yang dilakukan: plugin wordmark Rune diperbaiki
-memakai API entry/UI yang sebenarnya, dirilis sebagai **v2.0.8**.
-Verifikasi live 2.0.7 pada hari yang sama membuktikan gerbang
-free-tier sudah mati, IP probe bekerja dua verdict, dan auto-resume
-terkirim ke dua chat.
+Pekerjaan terakhir yang dilakukan: status dashboard tidak lagi
+macet di "Fixing the free limit" karena chat uji IP probe yang
+terarsip, dirilis sebagai **v2.0.9**.
 
-- Commit: `3468dbe` — "Fix Rune wordmark plugin entry to defineWindow/@opencode/ui, bump to v2.0.8"
-- Tag: `opencode-keepr-v2.0.8`
-- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.8
+- Commit: `6d38f6a` — "Exclude archived chats from pending so dashboard clears, bump to v2.0.9"
+- Tag: `opencode-keepr-v2.0.9`
+- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.9
 
 ## Masalah
 
-Plugin wordmark 2.0.6 tidak pernah me-render: entry
-`export default function init(ctx)` dan akses `view.ui` bukan API
-host Desktop. Menurut referensi resmi (contract 1.22/1.23), entry
-window-half adalah `plugin.defineWindow((ctx) => ...)` dari
-`@opencode/plugin`, dan node UI dibangun dari
-`require("@opencode/ui")` — bukan properti view render. Plugin lama
-terinstall diam-diam dan gagal tanpa error load yang terlihat.
+Headline dashboard menyala selama `pending_count() > 0`. Chat uji
+probe yang terarsip (`ses_d442…`, "opencode-keepr · IP test") masuk
+pending lewat scan wall saat probe pertamanya kena limit, dan
+tidak ada jalur yang mengeluarkannya — `dispatch_auto_resume`
+hanya menghapus sesi dari daftar resume-nya. Akibatnya dashboard
+tetap amber "Fixing the free limit" padahal chat user sudah
+ter-resume dan bisa dipakai.
 
 ## Perubahan
 
-- `src/desktop_brand.rs` — Template `init.js` memakai
-  `require("@opencode/plugin")` + `defineWindow` dan
-  `require("@opencode/ui")`; `Images.FromSvg` tetap dipakai untuk
-  SVG wordmark. Test generate ditambah assert
-  `defineWindow`, `require("@opencode/ui")`, dan ketiadaan `view.ui`.
-- `Cargo.toml`/`Cargo.lock` — versi `2.0.8`; `CHANGELOG.md` entri
-  2.0.8. Catatan rilis GitHub berisi ringkasan yang sama; bukan
-  prerelease dan `/releases/latest` menunjuk v2.0.8.
+- `src/guard.rs` — `add_pending()` menyaring sesi arsip (termasuk
+  chat uji) sebelum mencatat, dan membuang entri pending yang
+  belakangan terarsip dari state lama.
+- `src/core/state.rs` — `pending_count()` hanya menghitung sesi
+  non-arsip, jadi dashboard bersih segera setelah update tanpa
+  menunggu guard menulis ulang state. Ditambah test filter murni.
+- `Cargo.toml`/`Cargo.lock` — versi `2.0.9`; `CHANGELOG.md` entri
+  2.0.9. Catatan rilis GitHub berisi ringkasan yang sama; bukan
+  prerelease dan `/releases/latest` menunjuk v2.0.9.
 
 ## Verifikasi
 
-- Live 2.0.7 (sebelum perbaikan ini): sejak guard restart 15:44,
-  tidak ada lagi baris gerbang free-tier; urutan
-  `rotated #110` → `[ip-probe] spent` → `rotated #111` →
-  `[ip-probe] works` → continue terkirim dan tiba di 2 chat.
-  Baris probe `spent` terverifikasi dari DB (error
-  `provider.free-limit` sungguhan pada chat uji, retryAfterMs
-  4.002.000), dan `works` dari baris assistant tanpa error —
-  bukan false positive.
-- `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
-  (69 lolos, 4 ignored), `cargo build --release` bersih; binary
-  melaporkan `opencode-keepr 2.0.8`.
-- `--desktop-sync` binary rilis memasang ulang plugin (folder
-  `~/.config/opencode/plugins/opencode-keepr/` berisi entry baru),
-  dan tidak ada error load plugin keepr di log OpenCode (yang gagal
-  hanya plugin lain yang tidak terkait).
+- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (70 lolos,
+  4 ignored), `cargo build --release` bersih; binary melaporkan
+  `opencode-keepr 2.0.9`.
 - Release CI sukses; SHA-256 asset terverifikasi cocok dengan
-  `SHA256SUMS.txt` (`91aee1e9…3ec5ea`).
-- **Belum terverifikasi visual**: overlay wordmark di jendela Rune
-  hanya bisa dipastikan dengan membuka halaman new-session —
-  lakukan setelah self-update ke 2.0.8.
+  `SHA256SUMS.txt` (`d2fd177c…f1d9`).
+- **Verifikasi live tertunda**: setelah self-update ke 2.0.9,
+  dashboard harus menunjukkan "Everything is working" (hijau)
+  begitu tidak ada wall sungguhan yang pending — entri chat uji
+  lama di state langsung terabaikan oleh `pending_count()` baru.
 
 ## Belum dilakukan
 
-- Binary terinstall lokal masih 2.0.7 (folder plugin sudah diperbarui
-  oleh binary rilis 2.0.8 di atas); ambil 2.0.8 via
+- Binary terinstall lokal masih 2.0.8; ambil 2.0.9 via
   `opencode-keepr --self-update` bila diinginkan.
