@@ -1,55 +1,54 @@
-# Last update — opencode-keepr v2.0.6 (2026-12-28)
+# Last update — opencode-keepr v2.0.7 (2026-12-28)
 
-Pekerjaan terakhir yang dilakukan: tiga adopsi dari upstream
-(Infinite plugin + OpenHop + opencode-hop) dirilis sebagai
-**v2.0.6** — wordmark overlay untuk Rune, IP probe sebelum resume,
-dan klasifikasi refusal per kelas.
+Pekerjaan terakhir yang dilakukan: gerbang klasifikasi refusal
+free-tier dari v2.0.6 dicabut karena memblokir rotasi sama sekali,
+dirilis sebagai **v2.0.7**. Wordmark overlay Rune dan IP probe dari
+2.0.6 tidak berubah dan tetap aktif.
 
-- Commit fitur: `e73ebf6` — "Add Rune wordmark overlay, IP probe and refusal classification, bump to v2.0.6"
-- Tag: `opencode-keepr-v2.0.6`
-- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.6
+- Commit: `4df398c` — "Remove free-tier refusal gate blocking rotation, bump to v2.0.7"
+- Tag: `opencode-keepr-v2.0.7`
+- Release: https://github.com/pwvid/opencode-keepr/releases/tag/opencode-keepr-v2.0.7
+
+## Masalah
+
+Di v2.0.6, klasifikasi refusal menganggap semua model `opencode/*`
+sebagai tier gratis anonim yang tidak bisa digerakkan alamat baru,
+sehingga guard melewatkan rotasi sama sekali (“leaving it until the
+daily reset”) pada setiap wall. Akibatnya pindah sesi selalu mentok
+di kartu “You've used today's free messages”, dan Stop OpenCode
+backend tidak berpengaruh karena tidak ada rotasi yang menunggu
+dijalankan. Terlihat berulang di guard.log sejak 2.0.6 terpasang
+(2026-12-28 15:24 dst).
 
 ## Perubahan
 
-- `src/desktop_brand.rs` — Jalur Rune: plugin GUI Psychoscript
-  (contract 1.21) ditulis ke `~/.config/opencode/plugins/opencode-keepr/`;
-  slot `composer.before` menutupi wordmark asli dengan strip
-  `bg-base` dan menggambar wordmark keepr (SVG dari `wordmark_svgs()`
-  yang sudah ada), pola adopsi dari OpenHop `oc_plugin.py`. Folder
-  hanya ditulis/dihapus bila kosong atau bermarker keepr. Electron
-  tetap patch asar; switch free-limit card tetap Electron-only.
-- `src/core/ip_probe.rs` (baru) + `src/guard.rs` — Setelah rotasi
-  berhasil, chat uji tersembunyi (`--archived`, folder `guard/ip-test`,
-  model sama, lewat proxy keepr yang sama) menjawab dulu sebelum
-  `dispatch_auto_resume`. `Spent` → prefix baru di-blacklist dan
-  `probe_spent` dipasang, pending utuh (mesin status lama yang
-  menggerakkan hop berikutnya), chat user tidak disentuh.
-  `Works`/`Unknown` → resume seperti sebelumnya. Deteksi “back at”
-  sama antar dua IP → chat uji dibuang. Porting dari `ip_probe.py`.
-- `src/core/refusal.rs` (baru) + `src/guard.rs` — Klasifikasi refusal
-  dari model + teks error DB: tier `opencode/*` (free anonim) tidak
-  lagi di-spin (dibiarkan sampai reset harian), network-scoped
-  langsung rotasi, provider-requested di-cap 2 menit (helper
-  `cap_provider_wait`). Adopsi dari opencode-hop (2.4.5/2.3.5).
-- `Cargo.toml`/`Cargo.lock` — versi `2.0.6`; `CHANGELOG.md` entri
-  2.0.6. Catatan rilis GitHub berisi ringkasan yang sama; bukan
-  prerelease dan `/releases/latest` menunjuk v2.0.6.
+- `src/guard.rs` — Blok gerbang free-tier di jalur wall dan helper
+  `newest_refusal()` dihapus; jalur utama kembali persis seperti
+  sebelum 2.0.6 (wall → pending → cooldown/hunting → rotate →
+  dispatch). Pengecualian model `opencode/` di gerbang probe juga
+  dihapus — probe kini menguji model apa pun yang berhenti (tetap
+  fail-open ke `Unknown`).
+- `src/core/refusal.rs` — Dihapus bersama test-nya; tidak ada lagi
+  jalur yang memblok rotasi berdasarkan kelas refusal.
+- `Cargo.toml`/`Cargo.lock` — versi `2.0.7`; `CHANGELOG.md` entri
+  2.0.7. Catatan rilis GitHub berisi ringkasan yang sama; bukan
+  prerelease dan `/releases/latest` menunjuk v2.0.7.
 
 ## Verifikasi
 
-- `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (73 lolos,
-  4 ignored — termasuk test isi plugin hasil generate, parser
-  `last seq`/verdict/fresh-limit di probe, dan klasifikasi refusal),
-  `cargo build --release` bersih; binary melaporkan `opencode-keepr 2.0.6`.
-- Binary rilis `--desktop-sync` melaporkan plugin overlay Rune
-  terpasang (exit 0) dan folder plugin terverifikasi isinya di disk.
+- `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`
+  (69 lolos, 4 ignored), `cargo build --release` bersih; binary
+  melaporkan `opencode-keepr 2.0.7`.
+- Tidak ada sisa referensi `refusal`/`FreeTier`/`anonymous free tier`
+  di `guard.rs`.
 - Release CI sukses; SHA-256 asset terverifikasi cocok dengan
-  `SHA256SUMS.txt` (`15b6586d…a85462`).
-- **Belum terverifikasi live**: tampilan overlay di jendela Rune dan
-  perilaku probe saat pool jenuh — keduanya perlu diamati di Desktop
-  dan guard.log setelah self-update ke 2.0.6.
+  `SHA256SUMS.txt` (`593e5342…954fb`).
+- **Verifikasi live tertunda**: pada wall berikutnya guard.log harus
+  menunjukkan urutan `wall detected` → `rotated #N` → `[ip-probe]` →
+  `[auto-resume]`, tanpa baris “anonymous free tier”.
 
 ## Belum dilakukan
 
-- Binary terinstall lokal masih 2.0.5; ambil 2.0.6 via
-  `opencode-keepr --self-update` bila diinginkan.
+- Binary terinstall lokal masih 2.0.6; ambil 2.0.7 via
+  `opencode-keepr --self-update` bila diinginkan. Selama masih 2.0.6,
+  gerbang lama tetap aktif di mesin ini.
