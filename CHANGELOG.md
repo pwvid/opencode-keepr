@@ -2,6 +2,16 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.8] - 2026-12-28
+
+### Fixed
+- **The Rune wordmark overlay actually renders now.** The 2.0.6 GUI
+  plugin used a guessed entry shape (`export default function init`
+  plus `view.ui`), neither of which the desktop host provides, so the
+  plugin never drew anything: `defineWindow` and
+  `require("@opencode/ui")` are the real entry/UI APIs. The installed
+  plugin folder is refreshed on the next sync.
+
 ## [2.0.7] - 2026-12-28
 
 ### Fixed

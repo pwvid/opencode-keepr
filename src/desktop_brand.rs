@@ -161,7 +161,10 @@ fn rune_wordmark_js() -> String {
 const WORD_SVG = __BASE_SVG__;
 const WORD_SVG_STRONG = __STRONG_SVG__;
 
-export default function init(ctx) {
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+
+export default plugin.defineWindow((ctx) => {
   const Images = ctx.GetService("Images");
   const words = {};
   const wordImage = (dark) => words[dark] || (words[dark] = Images.FromSvg((dark ? WORD_SVG_STRONG : WORD_SVG).replace(/INK/g, dark ? "#fff" : "#000")));
@@ -170,14 +173,13 @@ export default function init(ctx) {
     at: "composer.before",
     render: (view, props) => {
       if (!props.draft) return null;
-      const ui = view.ui;
       return ui.col(
         { key: "keepr-wordmark-cover", pin: { left: 0, right: 0, bottom: 30 }, h: 124, pb: 18, fill: "bg-base", align: "center", justify: "end" },
         [ui.image({ key: "keepr-wordmark", image: wordImage(view.dark), w: "78%", maxW: 546, h: 98, fit: "contain", label: "opencode-keepr" })],
       );
     },
   });
-}
+});
 "##;
     template
         .replace("__BASE_SVG__", &format!("{base:?}"))
@@ -1329,6 +1331,9 @@ mod tests {
         assert!(js.contains("composer.before"));
         assert!(js.contains("keepr-wordmark-cover"));
         assert!(js.contains("Images.FromSvg"));
+        assert!(js.contains("defineWindow"));
+        assert!(js.contains("require(\"@opencode/ui\")"));
+        assert!(!js.contains("view.ui"));
         assert!(js.contains("opencode-keepr"));
         assert!(js.contains("viewBox=\"0 0 402 42\"") || js.contains("402 42"));
     }
