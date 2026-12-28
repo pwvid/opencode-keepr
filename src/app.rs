@@ -497,7 +497,8 @@ impl KeeprApp {
             self.notice("Another IP change or setup action is already running.");
             return;
         }
-        if warp::find_warp_cli().is_none() {
+        let psiphon_mode = crate::core::egress::load().is_psiphon();
+        if !psiphon_mode && warp::find_warp_cli().is_none() {
             self.notice_error("Cloudflare WARP isn't installed (warp-cli.exe not found).");
             return;
         }
@@ -509,15 +510,27 @@ impl KeeprApp {
         let scope = self.snapshot.scope.clone();
         pause::pause_for(180, "avatar-ui-hop");
         self.hop_running = true;
-        self.notice("Getting a new WARP address…");
+        self.notice(if psiphon_mode {
+            "Getting a new Psiphon address…"
+        } else {
+            "Getting a new WARP address…"
+        });
 
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let old = warp::egress_ip(&scope, 8)
-                .or_else(|| warp::local_v6().map(|addr| addr.to_string()))
-                .unwrap_or_default();
-            let result = warp::hop_once(&scope, 5);
+            let old = if psiphon_mode {
+                crate::core::psiphon::exit_ip().unwrap_or_default()
+            } else {
+                warp::egress_ip(&scope, 8)
+                    .or_else(|| warp::local_v6().map(|addr| addr.to_string()))
+                    .unwrap_or_default()
+            };
+            let result = if psiphon_mode {
+                crate::core::psiphon::rotate().ok()
+            } else {
+                warp::hop_once(&scope, 5)
+            };
             pause::clear();
             let failed = result.is_none();
             let text = match result {
@@ -1072,6 +1085,13 @@ impl KeeprApp {
         if self.snapshot.off {
             return "Off".into();
         }
+        if self.snapshot.egress_mode == "psiphon" {
+            return if self.snapshot.warp_connected {
+                "Psiphon · connected".into()
+            } else {
+                "Psiphon · not connected".into()
+            };
+        }
         if !self.snapshot.warp_connected {
             return "WARP · not connected".into();
         }
@@ -1079,6 +1099,59 @@ impl KeeprApp {
             "WARP".into()
         } else {
             format!("WARP · {}", self.snapshot.warp_mode)
+        }
+    }
+
+    /// Egress mode picker shown at the top of Status (and reused nowhere
+    /// else): WARP app-only / whole-PC, or Psiphon.
+    fn egress_picker(&mut self, ui: &mut egui::Ui) {
+        let psiphon = self.snapshot.egress_mode == "psiphon";
+        let isolated = self.snapshot.scope != "tun";
+        ui.horizontal(|ui| {
+            if choice_button(ui, "WARP · App only", !psiphon && isolated).clicked()
+                && (psiphon || !isolated)
+            {
+                self.set_scope("isolated");
+            }
+            if choice_button(ui, "WARP · Whole PC", !psiphon && !isolated).clicked()
+                && (psiphon || isolated)
+            {
+                self.set_scope("tun");
+            }
+            if choice_button(ui, "Psiphon", psiphon).clicked() && !psiphon {
+                self.set_psiphon();
+            }
+            ui.label(
+                RichText::new(if psiphon {
+                    "OpenCode via Psiphon core"
+                } else if isolated {
+                    "OpenCode only · local SOCKS5"
+                } else {
+                    "Everything · WARP tunnel"
+                })
+                .size(11.0)
+                .color(DIM),
+            );
+        });
+    }
+
+    fn egress_status_line(&self) -> String {
+        if self.snapshot.off {
+            return "Protection is off: OpenCode uses your normal connection.".into();
+        }
+        if self.snapshot.egress_mode == "psiphon" {
+            let ip = self
+                .snapshot
+                .warp_v6
+                .as_deref()
+                .map(prefix_or)
+                .unwrap_or_else(|| "—".into());
+            return format!("Psiphon egress: {ip} (region rotation on Get a new IP)");
+        }
+        if self.snapshot.warp_connected {
+            format!("WARP connected · {}", self.connection_label())
+        } else {
+            "WARP is not connected yet — background protection will keep trying.".into()
         }
     }
 
@@ -1310,19 +1383,38 @@ impl KeeprApp {
 
         ui.add_space(16.0);
 
-        ui.columns(4, |cols| {
+        // Connection: the daily controls first (egress choice, new IP,
+        // stop backend), then launch, then the read-only cards below.
+        card(ui, |ui| {
+            section_title(ui, "Connection");
+            ui.add_space(8.0);
+            self.egress_picker(ui);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Get a new IP").clicked() {
+                    self.hop();
+                }
+                if secondary_button(ui, "Stop OpenCode backend").clicked() {
+                    self.stop_backend();
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(self.egress_status_line())
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
+
+        ui.add_space(16.0);
+
+        ui.columns(2, |cols| {
             let width = cols[0].available_width();
             if primary_button_sized(&mut cols[0], "Launch Desktop", width).clicked() {
                 self.launch_desktop();
             }
             if secondary_button_sized(&mut cols[1], "Launch CLI", width).clicked() {
                 self.launch_cli();
-            }
-            if secondary_button_sized(&mut cols[2], "Stop OpenCode backend", width).clicked() {
-                self.stop_backend();
-            }
-            if secondary_button_sized(&mut cols[3], "Get a new IP", width).clicked() {
-                self.hop();
             }
         });
 
@@ -1424,25 +1516,9 @@ impl KeeprApp {
             ui.add_space(16.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Scope").size(12.0).color(MUTED));
+                ui.label(RichText::new("Egress").size(12.0).color(MUTED));
                 ui.add_space(8.0);
-                let isolated = self.snapshot.scope != "tun";
-                if choice_button(ui, "App only", isolated).clicked() && !isolated {
-                    self.set_scope("isolated");
-                }
-                if choice_button(ui, "Whole PC", !isolated).clicked() && isolated {
-                    self.set_scope("tun");
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(if isolated {
-                        "OpenCode only · local SOCKS5"
-                    } else {
-                        "Everything · WARP tunnel"
-                    })
-                    .size(11.0)
-                    .color(DIM),
-                );
+                self.egress_picker(ui);
             });
 
             if let Some(error) = &self.snapshot.warp_error {
@@ -1657,6 +1733,19 @@ impl KeeprApp {
                 });
             }
             Err(err) => self.notice_error(format!("Could not change the WARP scope: {err}")),
+        }
+    }
+
+    fn set_psiphon(&mut self) {
+        match crate::core::egress::set_psiphon() {
+            Ok(()) => {
+                self.snapshot.egress_mode = "psiphon".into();
+                self.notice("Switching egress to Psiphon…");
+                std::thread::spawn(move || {
+                    let _ = crate::core::psiphon::start("");
+                });
+            }
+            Err(err) => self.notice_error(format!("Could not switch to Psiphon: {err}")),
         }
     }
 

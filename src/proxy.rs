@@ -1,7 +1,8 @@
-//! Local HTTP/CONNECT proxy that keeps OpenCode on WARP.
+//! Local HTTP/CONNECT proxy that keeps OpenCode on the selected egress.
 //!
-//! Listens on `127.0.0.1:41987`. App-only mode tunnels through WARP's SOCKS5
-//! proxy on port 40000; whole-PC mode uses the WARP adapter's IPv6 address.
+//! Listens on `127.0.0.1:41987`. WARP app-only mode tunnels through WARP's
+//! SOCKS5 proxy on port 40000; whole-PC mode uses the WARP adapter's IPv6
+//! address; Psiphon mode forwards to the Psiphon core's local HTTP proxy.
 //! Proxied traffic is never allowed to fall back to the user's own connection.
 
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::core::{egress, log, paths, pause};
+use crate::core::{egress, log, paths, pause, psiphon};
 use crate::warp;
 
 const MAX_HEAD: usize = 65_536;
@@ -150,7 +151,15 @@ async fn handle_client(mut client: TcpStream, epoch: watch::Receiver<u64>) -> io
 
     match open_upstream(&host, port).await {
         Ok(mut upstream) => {
-            let mut request = format!("{method} {path} {proto}\r\n");
+            // The Psiphon core is an HTTP proxy: it needs the absolute URL in
+            // the request line, not the origin form. Other upstreams are the
+            // origin server itself and keep the origin form.
+            let request_target = if egress::load().is_psiphon() {
+                target.to_string()
+            } else {
+                path.clone()
+            };
+            let mut request = format!("{method} {request_target} {proto}\r\n");
             for header in &headers {
                 request.push_str(header);
                 request.push_str("\r\n");
@@ -321,6 +330,26 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
     let config = egress::load();
     let opencode = is_opencode_host(&clean);
 
+    // Psiphon mode: forward to the Psiphon core's HTTP proxy. The tunnel is
+    // established (CONNECT) here so failures stay fail-closed; the REST of
+    // the request handling differs from a direct origin connection.
+    if config.is_psiphon() {
+        let timeout = Duration::from_secs(10);
+        let stream = match http_proxy_connect(psiphon::http_port(), host, port, timeout).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                log_throttled(
+                    &clean,
+                    format!("proxy: cannot reach {clean} through Psiphon: {err}"),
+                );
+                return Err(RouteError::NoRealIp(format!(
+                    "Psiphon isn't answering ({err}); not sending this out with your own IP"
+                )));
+            }
+        };
+        return Ok(stream);
+    }
+
     // Fail closed unless a fresh keeper trace proves the path leaves through
     // WARP. While paused the keeper writes no traces, so there only a record
     // that positively proves a leak blocks traffic.
@@ -330,10 +359,12 @@ async fn open_upstream(host: &str, port: u16) -> Result<TcpStream, RouteError> {
                 "WARP says connected but is sending traffic out with the real IP".into(),
             ));
         }
-    } else if !egress::path_proven(PROVEN_MAX_AGE) {
+    } else if !config.is_psiphon() && !egress::path_proven(PROVEN_MAX_AGE) {
         // One synchronous refresh (egress_ip records the trace itself). The
         // 10 s budget matches the SOCKS attempt timeout: WARP's proxy-mode
         // handshake to the trace endpoints routinely takes longer than 4 s.
+        // Psiphon mode skips this gate (its CONNECT above already failed
+        // closed if the core wasn't answering).
         let scope = config.warp_scope.clone();
         let _ = tokio::task::spawn_blocking(move || warp::egress_ip(&scope, 10)).await;
         if !egress::path_proven(PROVEN_MAX_AGE) {
@@ -586,6 +617,85 @@ async fn socks5_handshake(mut stream: TcpStream, host: &str, port: u16) -> io::R
     Ok(stream)
 }
 
+/// Open a tunnel through a local HTTP proxy (the Psiphon core) with CONNECT.
+async fn http_proxy_connect(
+    proxy_port: u16,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let mut stream = connect_direct(
+        &SocketAddr::from(([127, 0, 0, 1], proxy_port))
+            .ip()
+            .to_string(),
+        proxy_port,
+        timeout,
+    )
+    .await?;
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP proxy CONNECT timed out",
+            ));
+        }
+        let read =
+            tokio::time::timeout(Duration::from_millis(250), stream.read_exact(&mut byte)).await;
+        match read {
+            Ok(Ok(1)) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+                if head.len() > 8192 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP proxy CONNECT response too large",
+                    ));
+                }
+            }
+            Ok(Ok(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP proxy closed during CONNECT",
+                ));
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => continue,
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let status = connect_status(&text);
+    match status {
+        Some(200..=299) => Ok(stream),
+        Some(code) => Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("HTTP proxy CONNECT refused ({code})"),
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP proxy CONNECT response is not HTTP",
+        )),
+    }
+}
+
+fn connect_status(head: &str) -> Option<u16> {
+    head.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+}
+
 fn log_throttled(host: &str, message: String) {
     static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
@@ -614,6 +724,16 @@ mod tests {
         assert!(is_opencode_host("cdn.opencode.com"));
         assert!(!is_opencode_host("example.com"));
         assert!(!is_opencode_host("notopencode.ai"));
+    }
+
+    #[test]
+    fn connect_response_status_parses() {
+        assert_eq!(
+            connect_status("HTTP/1.1 200 Connection Established\r\n\r\n"),
+            Some(200)
+        );
+        assert_eq!(connect_status("HTTP/1.1 403 Forbidden\r\n\r\n"), Some(403));
+        assert_eq!(connect_status("garbage\r\n\r\n"), None);
     }
 
     #[test]

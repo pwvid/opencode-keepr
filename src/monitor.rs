@@ -36,6 +36,7 @@ pub struct Snapshot {
     pub warp_checked: bool,
     pub warp_error: Option<String>,
     pub scope: String,
+    pub egress_mode: String,
     /// Which OpenCode Desktop layout is installed, if any. The settings page
     /// uses this to mark the Electron-only brand switches on Rune installs.
     pub desktop_kind: Option<DesktopKind>,
@@ -64,6 +65,7 @@ impl Default for Snapshot {
             warp_checked: false,
             warp_error: None,
             scope: egress::DEFAULT_SCOPE.into(),
+            egress_mode: "warp".into(),
             desktop_kind: None,
             stuck_chats: 0,
             failed_continues: 0,
@@ -136,33 +138,51 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
         .map(|last| now.duration_since(last) >= WARP_CHECK)
         .unwrap_or(true);
 
-    if due {
-        match warp::status() {
-            Ok(status) => {
-                cache.connected = status.connected;
-                cache.mode = status.mode;
-                cache.error = None;
-            }
-            Err(err) => {
-                cache.connected = false;
-                cache.mode.clear();
-                cache.error = Some(err);
-            }
-        }
+    if config.is_psiphon() {
+        let connected =
+            crate::core::psiphon::installed() && crate::core::psiphon::exit_ip().is_some();
+        cache.connected = connected;
+        cache.mode = "psiphon".into();
+        cache.error = None;
         cache.checked = Some(now);
-    }
+        let ip_due = cache
+            .ip_checked
+            .map(|last| now.duration_since(last) >= IP_CHECK)
+            .unwrap_or(true)
+            && cache.connected;
+        if ip_due {
+            cache.v6 = crate::core::psiphon::exit_ip();
+            cache.ip_checked = Some(now);
+        }
+    } else {
+        if due {
+            match warp::status() {
+                Ok(status) => {
+                    cache.connected = status.connected;
+                    cache.mode = status.mode;
+                    cache.error = None;
+                }
+                Err(err) => {
+                    cache.connected = false;
+                    cache.mode.clear();
+                    cache.error = Some(err);
+                }
+            }
+            cache.checked = Some(now);
+        }
 
-    let ip_due = cache
-        .ip_checked
-        .map(|last| now.duration_since(last) >= IP_CHECK)
-        .unwrap_or(true)
-        && cache.connected;
-    if ip_due {
-        // In app-only mode WARP's adapter has no IPv6 address; the egress IP is
-        // the one Cloudflare reports through the local SOCKS5 proxy.
-        cache.v6 = warp::egress_ip(&config.warp_scope, 6)
-            .or_else(|| warp::local_v6().map(|addr| addr.to_string()));
-        cache.ip_checked = Some(now);
+        let ip_due = cache
+            .ip_checked
+            .map(|last| now.duration_since(last) >= IP_CHECK)
+            .unwrap_or(true)
+            && cache.connected;
+        if ip_due {
+            // In app-only mode WARP's adapter has no IPv6 address; the egress IP is
+            // the one Cloudflare reports through the local SOCKS5 proxy.
+            cache.v6 = warp::egress_ip(&config.warp_scope, 6)
+                .or_else(|| warp::local_v6().map(|addr| addr.to_string()));
+            cache.ip_checked = Some(now);
+        }
     }
     if !cache.connected {
         cache.v6 = None;
@@ -240,7 +260,8 @@ fn collect(cache: &mut WarpCache) -> Snapshot {
         warp_v6: cache.v6.clone(),
         warp_checked: cache.checked.is_some(),
         warp_error: cache.error.clone(),
-        scope: config.warp_scope,
+        scope: config.warp_scope.clone(),
+        egress_mode: config.mode.clone(),
         desktop_kind: find_desktop_install().map(|desktop| desktop.kind),
         stuck_chats: cache.stuck_chats,
         failed_continues: cache.failed_continues,

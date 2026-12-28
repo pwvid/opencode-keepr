@@ -756,10 +756,16 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
     state.save();
 
     let _pause = PauseGuard::new();
+    let psiphon_mode = egress::load().is_psiphon();
     let mut new_v6 = String::new();
     for attempt in 1..=MAX_HOP_TRIES {
         heartbeat();
-        match warp::hop_once(&scope, 3) {
+        let hop_result = if psiphon_mode {
+            crate::core::psiphon::rotate().ok()
+        } else {
+            warp::hop_once(&scope, 3)
+        };
+        match hop_result {
             None => {
                 if egress::path_leaking(60) {
                     // WARP says Connected but sends traffic out with the user's
@@ -807,7 +813,12 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
             &Paths::guard_log(),
             "everything blacklisted — recycling oldest block",
         );
-        if let Some(cand) = warp::hop_once(&scope, 3) {
+        let cand = if psiphon_mode {
+            crate::core::psiphon::rotate().ok()
+        } else {
+            warp::hop_once(&scope, 3)
+        };
+        if let Some(cand) = cand {
             new_v6 = cand;
         }
     }
@@ -876,6 +887,12 @@ fn rotate_connection(state: &mut GuardState, warp_bin: Option<&Path>) {
 }
 
 fn current_warp_ip(scope: &str) -> String {
+    if egress::load().is_psiphon() {
+        if let Some(ip) = crate::core::psiphon::exit_ip() {
+            return ip;
+        }
+        return String::new();
+    }
     if let Some(ip) = warp::egress_ip(scope, 8) {
         return ip;
     }

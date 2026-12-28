@@ -458,6 +458,9 @@ fn find_curl() -> Option<PathBuf> {
 }
 
 /// Ask Cloudflare what it sees for traffic sent through the selected route.
+/// In psiphon mode the trace goes through the Psiphon HTTP proxy instead;
+/// `scope` is then ignored and the warp field will read `off` (the tunnel
+/// is Psiphon, not WARP) — callers treat a present IP as proven there.
 pub fn trace(scope: &str, timeout: u64) -> Option<Trace> {
     let curl = find_curl()?;
     let endpoints = [
@@ -465,9 +468,13 @@ pub fn trace(scope: &str, timeout: u64) -> Option<Trace> {
         "https://cloudflare.com/cdn-cgi/trace",
         "https://1.1.1.1/cdn-cgi/trace",
     ];
+    let psiphon_mode = crate::core::egress::load().is_psiphon();
     for endpoint in endpoints {
         let mut cmd = hidden_command(&curl);
-        if scope == "tun" {
+        if psiphon_mode {
+            let proxy = format!("http://127.0.0.1:{}", crate::core::psiphon::http_port());
+            cmd.args(["-x", &proxy]);
+        } else if scope == "tun" {
             cmd.args(["--noproxy", "*"]);
         } else {
             cmd.args(["-x", "socks5h://127.0.0.1:40000"]);
@@ -509,7 +516,11 @@ fn parse_trace(text: &str) -> Option<Trace> {
 pub fn egress_ip(scope: &str, timeout: u64) -> Option<String> {
     let trace = trace(scope, timeout)?;
     egress::record_path(&trace);
-    if trace.warp == "on" || trace.warp == "plus" {
+    if crate::core::egress::load().is_psiphon() {
+        // The Psiphon exit is not WARP; a trace that came back through the
+        // Psiphon proxy proves the path regardless of the warp field.
+        (!trace.ip.is_empty()).then_some(trace.ip)
+    } else if trace.warp == "on" || trace.warp == "plus" {
         Some(trace.ip)
     } else {
         None

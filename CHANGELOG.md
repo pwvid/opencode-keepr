@@ -2,6 +2,26 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.1.0] - 2026-12-29
+
+### Added
+- **Psiphon egress mode.** A third egress alongside WARP app-only and
+  whole-PC: OpenCode traffic goes through the Psiphon core's local
+  HTTP proxy instead of WARP. keepr does not bundle the core — it uses
+  the official Psiphon app's running proxy when there is one, else your
+  own `psiphon-tunnel-core.exe` from the usual install folders, PATH,
+  or `OPENCODE_PSIPHON_CORE`. Get a new IP rotates to a new region;
+  the IP probe and auto-resume work unchanged. Adopted from OpenCode
+  Infinite's `engine/psiphon.rs`.
+
+### Changed
+- **Status tab starts with the Connection card.** Egress choice
+  (WARP app-only / whole-PC / Psiphon), Get a new IP, and Stop
+  OpenCode backend now sit together at the top — the actions used
+  every day — with Launch Desktop / Launch CLI right below them and
+  the read-only cards after. The egress picker on the Protection tab
+  is the same control, so both tabs always agree.
+
 ## [2.0.11] - 2026-12-29
 
 ### Fixed

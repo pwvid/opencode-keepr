@@ -1,8 +1,9 @@
-//! WARP egress configuration in `lane/egress_mode.json`.
+//! Egress configuration in `lane/egress_mode.json`.
 //!
-//! v1 only supports the `warp` mode. The scope is either `isolated` (app-only:
-//! OpenCode goes through WARP's local SOCKS5 proxy on port 40000) or `tun`
-//! (whole PC: everything goes through WARP's tunnel).
+//! Two modes: `warp` (scope `isolated` app-only via WARP's local SOCKS5
+//! proxy on port 40000, or `tun` whole-PC via the WARP tunnel) and
+//! `psiphon` (OpenCode goes through the Psiphon core's local HTTP proxy;
+//! see `crate::core::psiphon`).
 
 use std::io;
 use std::path::PathBuf;
@@ -35,6 +36,10 @@ impl Egress {
 
     pub fn manual_warp(&self) -> bool {
         self.mode == "warp" || self.mode == "clean"
+    }
+
+    pub fn is_psiphon(&self) -> bool {
+        self.mode == "psiphon"
     }
 }
 
@@ -101,6 +106,33 @@ pub fn set_warp(scope: &str) -> io::Result<()> {
     std::fs::write(config_path(), body)?;
     let _ = std::fs::write(Paths::lane_dir().join("custom_proxy_index.txt"), "0");
     Ok(())
+}
+
+/// Switch egress to Psiphon, keeping the stored WARP scope for when the
+/// user switches back.
+pub fn set_psiphon() -> io::Result<()> {
+    Paths::ensure()?;
+    let old = read_raw().unwrap_or_default();
+    let scope = old
+        .get("warp_scope")
+        .and_then(Value::as_str)
+        .filter(|s| s.eq_ignore_ascii_case("tun"))
+        .map(|_| "tun")
+        .unwrap_or(DEFAULT_SCOPE);
+    let mut out = Map::new();
+    out.insert("mode".into(), Value::String("psiphon".into()));
+    out.insert("warp_scope".into(), Value::String(scope.into()));
+    if let Some(v) = old.get("custom_proxy") {
+        out.insert("custom_proxy".into(), v.clone());
+    }
+    if let Some(v) = old.get("custom_type") {
+        out.insert("custom_type".into(), v.clone());
+    }
+    if let Some(v) = old.get("vpn_id") {
+        out.insert("vpn_id".into(), v.clone());
+    }
+    let body = serde_json::to_vec_pretty(&Value::Object(out)).unwrap_or_default();
+    std::fs::write(config_path(), body)
 }
 
 fn read_raw() -> Option<Map<String, Value>> {
