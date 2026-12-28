@@ -296,6 +296,30 @@ fn log(message: impl AsRef<str>) {
     log::append(&Paths::keeper_log(), message);
 }
 
+/// Full tunnel resets (endpoint reset + rotate-keys) are expensive and can
+/// leave WARP registration half-reset ("accept its terms" again) when they
+/// run back-to-back. The keeper tick calls `ensure_connected` every 45 s,
+/// so a flapping tunnel would otherwise be reset on every tick. Throttle
+/// to one full reset per 5 minutes; reconnect-only attempts stay free.
+const FULL_RESET_GAP: Duration = Duration::from_secs(300);
+
+fn full_reset_allowed() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::core::paths::unix_now();
+    let last = LAST.load(Ordering::Relaxed);
+    if !reset_due(last, now, FULL_RESET_GAP.as_secs()) {
+        return false;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    true
+}
+
+/// Pure throttle decision (unit-tested without clock or statics).
+fn reset_due(last_reset: u64, now: u64, gap_secs: u64) -> bool {
+    last_reset == 0 || now.saturating_sub(last_reset) >= gap_secs
+}
+
 /// Verify WARP is connected, repairing it if needed. Respects the pause lock.
 pub fn ensure_connected(scope: &str) -> bool {
     if find_warp_cli().is_none() {
@@ -341,6 +365,18 @@ pub fn ensure_connected(scope: &str) -> bool {
     }
 
     if crate::core::pause::is_paused() {
+        return false;
+    }
+    if !full_reset_allowed() {
+        // Just reset recently: a reconnect-only pass is enough this tick.
+        // Back-to-back full resets can leave registration half-reset.
+        let _ = run_warp(&["connect"], Duration::from_secs(15));
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_secs(1));
+            if status().map(|s| s.connected).unwrap_or(false) {
+                return true;
+            }
+        }
         return false;
     }
     log(if scope == "tun" {
@@ -632,6 +668,14 @@ mod tests {
         assert!(status.connected);
         let status = parse_text_status("Status update: Disconnected\n");
         assert!(!status.connected);
+    }
+
+    #[test]
+    fn full_reset_is_throttled() {
+        assert!(reset_due(0, 1_000, 300)); // never reset: due
+        assert!(!reset_due(1_000, 1_100, 300)); // just reset: not due
+        assert!(reset_due(1_000, 1_300, 300)); // gap boundary: due
+        assert!(reset_due(1_000, 5_000, 300));
     }
 
     #[test]

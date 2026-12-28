@@ -2,6 +2,18 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.11] - 2026-12-29
+
+### Fixed
+- **WARP is no longer full-reset on every keeper tick.** The 45-second
+  tick ran a complete tunnel reset (endpoint reset + rotate-keys)
+  whenever one status check read disconnected, so a flapping tunnel
+  was reset back-to-back — sometimes several times in minutes — which
+  can leave registration half-reset (WARP then asks to accept its
+  terms again). Full resets are now throttled to one per five
+  minutes; other ticks only try a plain reconnect. Manual "Get a new
+  IP" and the leak repair path are unchanged.
+
 ## [2.0.10] - 2026-12-29
 
 ### Fixed
