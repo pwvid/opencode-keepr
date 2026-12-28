@@ -8,7 +8,6 @@ pub mod opencode_db;
 pub mod pacing;
 pub mod paths;
 pub mod pause;
-pub mod refusal;
 pub mod service;
 pub mod settings;
 pub mod state;

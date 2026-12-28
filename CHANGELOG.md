@@ -2,6 +2,16 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.7] - 2026-12-28
+
+### Fixed
+- **Rotation is no longer skipped for free-tier chats.** The 2.0.6
+  refusal gate treated every `opencode/...` model as the anonymous
+  free tier whose limit no address can move, so the guard stopped
+  rotating entirely and chats sat on the limit card until the daily
+  reset. That gate is removed; walls rotate again as before, with the
+  IP probe (2.0.6) as the only pre-resume check.
+
 ## [2.0.6] - 2026-12-28
 
 ### Added

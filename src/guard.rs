@@ -19,7 +19,6 @@ use crate::core::opencode_db;
 use crate::core::pacing;
 use crate::core::paths::{self, Paths};
 use crate::core::pause;
-use crate::core::refusal::{self, RefusalKind};
 use crate::core::state::GuardState;
 use crate::warp;
 
@@ -181,21 +180,6 @@ pub fn run() -> anyhow::Result<()> {
 
         add_pending(&mut state, &sessions, now);
         state.save();
-
-        // Refusal class (opencode-hop): the anonymous free tier cannot be
-        // moved by a new address, so don't burn the pool spinning on it.
-        if !state.pending.is_empty() && !probe_wall {
-            let (model, error_text) = newest_refusal(&state);
-            if refusal::classify(&model, &error_text) == RefusalKind::FreeTier {
-                log::append(
-                    &Paths::guard_log(),
-                    "that chat is on OpenCode's anonymous free tier, which a new \
-                     address can't unlock — leaving it until the daily reset instead \
-                     of rotating through the pool",
-                );
-                continue;
-            }
-        }
 
         if state.next_address_at > 0.0 {
             continue;
@@ -509,43 +493,6 @@ fn clock_local(at: i64) -> String {
         let day = at.rem_euclid(86400);
         format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
     }
-}
-
-/// (model, error text) of the newest free-limit refusal among pending
-/// chats, for refusal classification. Empty strings when unknown.
-fn newest_refusal(state: &GuardState) -> (String, String) {
-    let db = Paths::opencode_db();
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return (String::new(), String::new());
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(3));
-    let sids: Vec<&String> = state.pending.keys().collect();
-    let mut best: Option<(i64, String, String)> = None;
-    for sid in sids {
-        let model = opencode_db::model_for(sid);
-        let query = conn.prepare(
-            "SELECT time_created, data FROM session_message
-             WHERE session_id = ?1 AND data LIKE '%free-limit%'
-             ORDER BY time_created DESC LIMIT 1",
-        );
-        let Ok(mut stmt) = query else { continue };
-        let hit = stmt.query_row([sid.as_str()], |row| {
-            Ok((
-                row.get::<_, i64>(0).unwrap_or(0),
-                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            ))
-        });
-        if let Ok((created, data)) = hit
-            && best.as_ref().is_none_or(|(at, _, _)| created >= *at)
-        {
-            best = Some((created, model, data));
-        }
-    }
-    best.map(|(_, model, data)| (model, data))
-        .unwrap_or_default()
 }
 
 /// When the newest free-limit error says its address comes back, else the
@@ -987,9 +934,7 @@ fn probe_fresh_ip(state: &mut GuardState, sids: &[String]) -> bool {
         .first()
         .map(|sid| opencode_db::model_for(sid))
         .unwrap_or_default();
-    if model.is_empty() || model.starts_with("opencode/") {
-        // The probe chat shares the stopped chat's model family; the
-        // anonymous free tier is handled by refusal classification.
+    if model.is_empty() {
         return false;
     }
     let (verdict, note) = ip_probe::check_ip(&model, &state.current);
