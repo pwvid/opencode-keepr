@@ -256,9 +256,27 @@ fn next_free_reset(now: i64) -> i64 {
 }
 
 fn add_pending(state: &mut GuardState, sessions: &[String], now: i64) {
-    for sid in sessions {
-        if !sid.is_empty() {
-            state.pending.entry(sid.clone()).or_insert(now as f64);
+    // Archived chats (including the hidden IP-probe test chat) are never
+    // helped and must not keep the dashboard on "Fixing the free limit":
+    // they otherwise linger in pending forever.
+    let wanted: Vec<String> = sessions
+        .iter()
+        .filter(|sid| !sid.is_empty())
+        .cloned()
+        .collect();
+    let archived = opencode_db::archived_chats(&wanted);
+    for sid in wanted {
+        if !archived.contains(&sid) {
+            state.pending.entry(sid).or_insert(now as f64);
+        }
+    }
+    // Drop entries that have since been archived (e.g. the probe chat
+    // after it was created), so stale state file contents self-clean.
+    if !state.pending.is_empty() {
+        let current: Vec<String> = state.pending.keys().cloned().collect();
+        let now_archived = opencode_db::archived_chats(&current);
+        for sid in now_archived {
+            state.pending.remove(&sid);
         }
     }
 }

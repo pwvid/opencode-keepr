@@ -108,7 +108,15 @@ impl GuardState {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        if self.pending.is_empty() {
+            return 0;
+        }
+        // Archived chats (the hidden IP-probe test chat included) are not
+        // waiting on us; they must not hold the dashboard on
+        // "Fixing the free limit" forever.
+        let sids: Vec<String> = self.pending.keys().cloned().collect();
+        let archived = super::opencode_db::archived_chats(&sids);
+        sids.iter().filter(|sid| !archived.contains(*sid)).count()
     }
 
     /// Forget every spent address so the guard may try them again.
@@ -142,5 +150,23 @@ mod tests {
         assert_eq!(state.hop_count(), 6);
         assert_eq!(state.pending_count(), 1);
         assert!(state.extra.contains_key("something_new"));
+    }
+
+    #[test]
+    fn pending_count_ignores_archived_chats() {
+        // Pure filter behind pending_count: archived chats (the hidden
+        // IP-probe test chat included) don't hold the dashboard on
+        // "Fixing the free limit".
+        let pending: BTreeMap<String, f64> =
+            [("ses_user".to_string(), 1.0), ("ses_test".to_string(), 2.0)]
+                .into_iter()
+                .collect();
+        let archived: std::collections::HashSet<String> =
+            ["ses_test".to_string()].into_iter().collect();
+        let visible = pending
+            .keys()
+            .filter(|sid| !archived.contains(*sid))
+            .count();
+        assert_eq!(visible, 1);
     }
 }

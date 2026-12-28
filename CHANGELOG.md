@@ -2,6 +2,17 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.9] - 2026-12-28
+
+### Fixed
+- **Dashboard no longer sticks on "Fixing the free limit".** The
+  hidden IP-probe test chat (archived) entered the guard's pending
+  set when its first probe hit the limit, and nothing ever removed
+  it, so the status stayed amber long after the user's chats were
+  resumed. Archived chats are now filtered out when pending is
+  recorded and when it is counted, so the dashboard shows
+  "Everything is working" once real chats are through.
+
 ## [2.0.8] - 2026-12-28
 
 ### Fixed
