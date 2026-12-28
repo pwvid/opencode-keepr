@@ -2,6 +2,28 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.6] - 2026-12-28
+
+### Added
+- **opencode-keepr wordmark on the Rune desktop.** The Rune shell has no
+  `app.asar` to patch, so the wordmark is now drawn by a small GUI
+  plugin installed into OpenCode's plugins folder: on the new-session
+  page a background-colored strip covers OpenCode's own wordmark and
+  the keepr wordmark is drawn in its place. The Electron desktop keeps
+  using the asar patch; the free-limit card switch remains
+  Electron-only. Adopted from OpenHop's `oc_plugin` overlay pattern.
+- **IP probe before resuming chats.** After a rotation, a hidden test
+  chat (sent through the same proxy path, never shown in the chat
+  list) answers first. If the fresh address is already spent, it is
+  blacklisted and rotation continues without sending "continue" to
+  the user's chats, so they don't collect a stack of them. An
+  inconclusive probe falls back to today's behavior.
+- **Refusals are classified before rotating.** A refusal on
+  OpenCode's anonymous free tier can't be moved by a new address, so
+  the guard now leaves those chats alone instead of spinning through
+  the pool; network-scoped refusals rotate right away. Adopted from
+  opencode-hop's refusal handling.
+
 ## [2.0.5] - 2026-12-20
 
 ### Changed

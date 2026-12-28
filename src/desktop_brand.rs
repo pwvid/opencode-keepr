@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::core::log;
-use crate::core::opencode::{DesktopKind, find_desktop_install, patchable};
+use crate::core::opencode::{DesktopKind, find_desktop_install};
+use crate::core::paths as core_paths;
 use crate::core::paths::{self, Paths};
 use crate::core::settings::{self, Settings};
 
@@ -38,22 +39,25 @@ pub enum Sync {
     Ok,
     /// Nothing was touched (Desktop is open, or the build protects its files).
     Skip(&'static str),
-    /// Desktop is installed but this build cannot be patched (Rune shell has
-    /// no asar). Saying so beats a silent "already up to date".
+    /// Desktop is installed but this build cannot be patched. Kept for
+    /// future layouts; saying so beats a silent "already up to date".
+    #[allow(dead_code)]
     Unsupported(&'static str),
     Changed(String),
     Failed(String),
 }
 
-const RUNE_UNSUPPORTED: &str = "This OpenCode Desktop (Rune shell, upstream v2.6.2+) has no app.asar to patch, so the wordmark and free-limit card settings don't apply to it. They still work on the classic Electron desktop.";
+#[allow(dead_code)]
+const RUNE_UNSUPPORTED: &str = "This OpenCode Desktop (Rune shell, upstream v2.6.2+) has no app.asar to patch; the wordmark is drawn by a GUI plugin instead. The free-limit card switch still applies to the classic Electron desktop only.";
 
 pub fn sync() -> Sync {
     let Some(desktop) = find_desktop_install() else {
         return Sync::Ok;
     };
-    // Upstream v2.6.2+ (Rune shell) has no asar to patch.
-    if !patchable(&desktop) {
-        return Sync::Unsupported(RUNE_UNSUPPORTED);
+    // Upstream v2.6.2+ (Rune shell) has no asar to patch: the wordmark is
+    // drawn by a GUI plugin in OpenCode's plugins folder instead.
+    if desktop.kind == DesktopKind::Rune {
+        return sync_rune_wordmark();
     }
     let dir = desktop.dir;
     if desktop_running(&dir) {
@@ -94,8 +98,8 @@ pub fn restore() -> Sync {
     let Some(desktop) = find_desktop_install() else {
         return Sync::Ok;
     };
-    if !patchable(&desktop) {
-        return Sync::Unsupported(RUNE_UNSUPPORTED);
+    if desktop.kind == DesktopKind::Rune {
+        return restore_rune_wordmark();
     }
     let dir = desktop.dir;
     if desktop_running(&dir) {
@@ -119,6 +123,146 @@ pub fn restore() -> Sync {
         ),
         Ok(false) => Sync::Ok,
         Err(err) => Sync::Failed(err),
+    }
+}
+
+const PLUGIN_MARKER: &str = "opencode-keepr-wordmark-plugin";
+
+fn rune_plugin_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| core_paths::home().join(".config"));
+    base.join("opencode").join("plugins").join("opencode-keepr")
+}
+
+fn rune_plugin_files() -> Vec<(String, String)> {
+    vec![
+        (
+            "package.json".into(),
+            format!(
+                "{{\n  \"name\": \"opencode-keepr\",\n  \"version\": \"{}\",\n  \"keeprMarker\": \"{PLUGIN_MARKER}\"\n}}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
+        (
+            "gui/plugin.toml".into(),
+            "id = \"opencode-keepr\"\nname = \"opencode-keepr\"\nversion = \"2\"\ncontract = \"1.21\"\nentry = \"init.js\"\ndescription = \"opencode-keepr wordmark on the OpenCode start screen\"\ncapabilities = []\n".into(),
+        ),
+        ("gui/init.js".into(), rune_wordmark_js()),
+    ]
+}
+
+fn rune_wordmark_js() -> String {
+    let (base, strong, _) = wordmark_svgs();
+    let template = r##"// opencode-keepr wordmark overlay for the Rune shell (no asar to patch).
+// Registered on composer.before: on the new-session page a window-wide strip
+// painted with the page background covers OpenCode's own wordmark, and our
+// wordmark is drawn in the same place. Pattern follows the upstream plugins.
+const WORD_SVG = __BASE_SVG__;
+const WORD_SVG_STRONG = __STRONG_SVG__;
+
+export default function init(ctx) {
+  const Images = ctx.GetService("Images");
+  const words = {};
+  const wordImage = (dark) => words[dark] || (words[dark] = Images.FromSvg((dark ? WORD_SVG_STRONG : WORD_SVG).replace(/INK/g, dark ? "#fff" : "#000")));
+  ctx.AddSlot({
+    id: "wordmark",
+    at: "composer.before",
+    render: (view, props) => {
+      if (!props.draft) return null;
+      const ui = view.ui;
+      return ui.col(
+        { key: "keepr-wordmark-cover", pin: { left: 0, right: 0, bottom: 30 }, h: 124, pb: 18, fill: "bg-base", align: "center", justify: "end" },
+        [ui.image({ key: "keepr-wordmark", image: wordImage(view.dark), w: "78%", maxW: 546, h: 98, fit: "contain", label: "opencode-keepr" })],
+      );
+    },
+  });
+}
+"##;
+    template
+        .replace("__BASE_SVG__", &format!("{base:?}"))
+        .replace("__STRONG_SVG__", &format!("{strong:?}"))
+}
+
+fn is_ours_plugin(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("package.json"))
+        .map(|text| text.contains(PLUGIN_MARKER))
+        .unwrap_or(false)
+}
+
+fn rune_plugin_files_match(dir: &Path, files: &[(String, String)]) -> bool {
+    files.iter().all(|(name, text)| {
+        std::fs::read_to_string(dir.join(name))
+            .map(|got| got == *text)
+            .unwrap_or(false)
+    })
+}
+
+fn write_plugin_files(dir: &Path, files: &[(String, String)]) -> Result<(), String> {
+    for (name, text) in files {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("couldn't create the plugin folder: {err}"))?;
+        }
+        let replacement = path.with_file_name(format!(
+            "{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("plugin")
+        ));
+        std::fs::write(&replacement, text)
+            .map_err(|err| format!("couldn't write the plugin file: {err}"))?;
+        std::fs::rename(&replacement, &path)
+            .map_err(|err| format!("couldn't install the plugin file: {err}"))?;
+    }
+    Ok(())
+}
+
+fn sync_rune_wordmark() -> Sync {
+    let want = Settings::load().boolean(settings::keys::DESKTOP_BRAND);
+    let dir = rune_plugin_dir();
+    let files = rune_plugin_files();
+
+    if !want {
+        return restore_rune_wordmark();
+    }
+    if rune_plugin_files_match(&dir, &files) {
+        return Sync::Ok;
+    }
+    if dir.exists()
+        && std::fs::read_dir(&dir)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+        && !is_ours_plugin(&dir)
+    {
+        return Sync::Failed(
+            "another plugin already uses the opencode-keepr folder; nothing was changed".into(),
+        );
+    }
+    match write_plugin_files(&dir, &files) {
+        Ok(()) => Sync::Changed(
+            "OpenCode Desktop updated (wordmark overlay plugin installed); it will show next time it opens."
+                .into(),
+        ),
+        Err(err) => Sync::Failed(err),
+    }
+}
+
+fn restore_rune_wordmark() -> Sync {
+    let dir = rune_plugin_dir();
+    if !dir.exists() {
+        return Sync::Ok;
+    }
+    if !is_ours_plugin(&dir) {
+        return Sync::Ok;
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Sync::Changed(
+            "OpenCode Desktop is back to its original look; it will show next time it opens."
+                .into(),
+        ),
+        Err(err) => Sync::Failed(format!("couldn't remove the wordmark plugin: {err}")),
     }
 }
 
@@ -1166,6 +1310,27 @@ mod tests {
         assert!(set_state_for(&root, Some(true), None, &|| false, None, &backup).is_err());
         assert_eq!(std::fs::metadata(&asar).unwrap().len(), size);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rune_plugin_files_carry_the_wordmark_overlay() {
+        let files = rune_plugin_files();
+        let find = |name: &str| {
+            files
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, text)| text.as_str())
+                .unwrap_or_default()
+        };
+        assert!(find("package.json").contains(PLUGIN_MARKER));
+        let toml = find("gui/plugin.toml");
+        assert!(toml.contains("contract = \"1.21\""));
+        let js = find("gui/init.js");
+        assert!(js.contains("composer.before"));
+        assert!(js.contains("keepr-wordmark-cover"));
+        assert!(js.contains("Images.FromSvg"));
+        assert!(js.contains("opencode-keepr"));
+        assert!(js.contains("viewBox=\"0 0 402 42\"") || js.contains("402 42"));
     }
 
     #[test]

@@ -39,7 +39,8 @@ pub fn find_desktop_install() -> Option<Desktop> {
 }
 
 /// Whether this install can be patched with the asar wordmark/banner patch.
-/// Only Electron installs have an asar; Rune installs are skipped gracefully.
+/// Only Electron installs have an asar; Rune installs use the GUI plugin.
+#[allow(dead_code)]
 pub fn patchable(desktop: &Desktop) -> bool {
     desktop.kind == DesktopKind::Electron
         && desktop.dir.join("resources").join("app.asar").is_file()

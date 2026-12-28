@@ -1770,21 +1770,27 @@ impl KeeprApp {
         card(ui, |ui| {
             section_title(ui, "OpenCode Desktop");
             ui.add_space(8.0);
-            // The wordmark/free-limit patch edits Electron's app.asar; the
-            // Rune shell (upstream v2.6.2+) has none, so the switches are
-            // disabled there instead of looking functional while doing nothing.
-            let (brand_enabled, wordmark_desc, banner_desc) = match self.snapshot.desktop_kind {
+            // Electron patches its app.asar; the Rune shell (upstream
+            // v2.6.2+) has none, so the wordmark there is drawn by a GUI
+            // plugin and the free-limit card switch stays Electron-only.
+            let (wordmark_enabled, banner_enabled, wordmark_desc, banner_desc) = match self
+                .snapshot
+                .desktop_kind
+            {
                 Some(opencode::DesktopKind::Electron) => (
+                    true,
                     true,
                     "Show the opencode-keepr wordmark on the OpenCode start screen.",
                     "Hide the card that replaces the chat box at the free limit.",
                 ),
                 Some(opencode::DesktopKind::Rune) => (
+                    true,
                     false,
-                    "Not supported on the Rune desktop (OpenCode v2.6.2+). Applies to the classic Electron desktop only.",
-                    "Not supported on the Rune desktop (OpenCode v2.6.2+). Applies to the classic Electron desktop only.",
+                    "Show the opencode-keepr wordmark on the OpenCode start screen.",
+                    "Applies to the classic Electron desktop only (no app.asar on the Rune shell).",
                 ),
                 None => (
+                    false,
                     false,
                     "OpenCode Desktop was not found on this computer.",
                     "OpenCode Desktop was not found on this computer.",
@@ -1796,7 +1802,7 @@ impl KeeprApp {
                 wordmark_desc,
                 &self.snapshot.settings,
                 settings::keys::DESKTOP_BRAND,
-                brand_enabled,
+                wordmark_enabled,
             );
             let banner = setting_switch(
                 ui,
@@ -1804,7 +1810,7 @@ impl KeeprApp {
                 banner_desc,
                 &self.snapshot.settings,
                 settings::keys::HIDE_LIMIT_BANNER,
-                brand_enabled,
+                banner_enabled,
             );
             changed |= wordmark || banner;
             brand_changed = wordmark || banner;
