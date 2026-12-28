@@ -2,6 +2,18 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.0.10] - 2026-12-29
+
+### Fixed
+- **Duplicate keepers can no longer run side by side.** The worker
+  mutexes used the `Local\` namespace, which is per Windows session:
+  a keeper from the sign-in task and one from the GUI each acquired
+  their own copy, so both ran — one log-spamming proxy bind failures
+  (port 41987) every few seconds while both double-repaired WARP,
+  which looked like repeated connect/disconnect. The mutexes now use
+  `Global\`, and a keeper whose proxy port is already held by another
+  opencode-keepr process exits cleanly instead of retrying forever.
+
 ## [2.0.9] - 2026-12-28
 
 ### Fixed

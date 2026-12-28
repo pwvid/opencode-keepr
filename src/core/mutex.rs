@@ -37,8 +37,12 @@ mod imp {
 
     impl NamedMutex {
         /// Returns `None` when another process (or worker) already holds the mutex.
+        /// `Global\` (not `Local\`) so a worker started by the sign-in task in
+        /// another session still collides with the GUI-started one: with
+        /// `Local\` each session has its own namespace and both copies run,
+        /// double-binding the proxy port and double-repairing WARP.
         pub fn acquire(name: &str) -> Option<Self> {
-            let wide: Vec<u16> = format!("Local\\{}\0", full_name(name))
+            let wide: Vec<u16> = format!("Global\\{}\0", full_name(name))
                 .encode_utf16()
                 .collect();
             // SAFETY: the name is NUL-terminated and outlives the call; the returned
@@ -66,9 +70,9 @@ mod imp {
         }
     }
 
-    /// Probe whether any process currently holds `Local\<name>`.
+    /// Probe whether any process currently holds `Global\<name>`.
     pub fn is_held(name: &str) -> bool {
-        let wide: Vec<u16> = format!("Local\\{}\0", full_name(name))
+        let wide: Vec<u16> = format!("Global\\{}\0", full_name(name))
             .encode_utf16()
             .collect();
         // SAFETY: the name is NUL-terminated and outlives the call; the returned

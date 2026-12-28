@@ -110,6 +110,19 @@ async fn proxy_supervisor(port: u16) {
                 proxy::serve(listener).await;
             }
             Err(err) => {
+                // Port held by another opencode-keepr process (a duplicate
+                // keeper the mutex somehow missed): exit so the duplicate
+                // stops log-spamming bind failures and stops double-repairing
+                // WARP. A foreign holder keeps the retry loop.
+                if port_held_by_keepr(port) {
+                    log::append(
+                        &Paths::keeper_log(),
+                        format!(
+                            "port {port} already held by another opencode-keepr; exiting duplicate keeper"
+                        ),
+                    );
+                    return;
+                }
                 log::append(
                     &Paths::keeper_log(),
                     format!("service proxy bind failed on port {port}: {err} (retrying)"),
@@ -118,6 +131,25 @@ async fn proxy_supervisor(port: u16) {
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+}
+
+fn port_owner_process_name(port: u16) -> Option<String> {
+    let script = format!(
+        "(Get-Process -Id ((Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess) -ErrorAction SilentlyContinue).ProcessName"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn port_held_by_keepr(port: u16) -> bool {
+    port_owner_process_name(port).is_some_and(|name| name.eq_ignore_ascii_case("opencode-keepr"))
 }
 
 fn heartbeat() {
