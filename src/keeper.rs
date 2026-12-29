@@ -76,8 +76,10 @@ pub fn run() -> anyhow::Result<()> {
             last_tick = Some(Instant::now());
             let config = egress::load();
             if config.is_psiphon() {
-                if crate::core::psiphon::exit_ip().is_none() {
-                    let _ = crate::core::psiphon::start("");
+                if crate::core::psiphon::exit_ip().is_none()
+                    && let Err(err) = crate::core::psiphon::start("")
+                {
+                    log::append(&Paths::keeper_log(), format!("psiphon: {err}"));
                 }
             } else if config.manual_warp() {
                 warp::ensure_connected(&config.warp_scope);

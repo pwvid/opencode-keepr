@@ -2,6 +2,18 @@
 
 All notable changes to opencode-keepr are documented here.
 
+## [2.1.1] - 2026-12-29
+
+### Fixed
+- **Psiphon now uses the right proxy port (18121) and says so when it
+  cannot start.** 2.1.0 guessed port 1194 — not the Psiphon core's
+  configured port in the Infinite engine (18121) — so the tunnel
+  probe and forwarding never agreed with the core that was spawned.
+  Starting/rotating Psiphon now also reports the exact failure (core
+  not found, didn't connect in 60 s, …) in the dashboard and keeper
+  log instead of silently leaving the WARP status on screen, and the
+  snapshot reads its connected state from the Psiphon probe itself.
+
 ## [2.1.0] - 2026-12-29
 
 ### Added

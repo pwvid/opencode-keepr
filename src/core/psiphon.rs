@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::core::paths::{self, Paths};
 
-pub const PSIPHON_HTTP_PORT: u16 = 1194;
+pub const PSIPHON_HTTP_PORT: u16 = 18121;
 
 const CLIENT_VERSION: &str = "45";
 const PROPAGATION_CHANNEL_ID: &str = "92AACC5BABE0944C";
@@ -401,6 +401,13 @@ fn save_region(region: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_port_matches_infinite_engine() {
+        // Must match Infinite's PSIPHON_HTTP (18121): the core config, the
+        // probe and the proxy forwarding all key off this one constant.
+        assert_eq!(PSIPHON_HTTP_PORT, 18121);
+    }
 
     #[test]
     fn app_port_from_registry() {

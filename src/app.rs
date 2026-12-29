@@ -527,7 +527,18 @@ impl KeeprApp {
                     .unwrap_or_default()
             };
             let result = if psiphon_mode {
-                crate::core::psiphon::rotate().ok()
+                // Surface the exact reason (no core, didn't connect in 60 s,
+                // app owns the exit) instead of a generic failure.
+                match crate::core::psiphon::rotate() {
+                    Ok(ip) => Some(ip),
+                    Err(err) => {
+                        log::append(
+                            &paths::Paths::keeper_log(),
+                            format!("GUI psiphon hop failed: {err}"),
+                        );
+                        None
+                    }
+                }
             } else {
                 warp::hop_once(&scope, 5)
             };
@@ -1741,8 +1752,17 @@ impl KeeprApp {
             Ok(()) => {
                 self.snapshot.egress_mode = "psiphon".into();
                 self.notice("Switching egress to Psiphon…");
+                let tx = self.events_tx.clone();
+                let ctx = self.ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = crate::core::psiphon::start("");
+                    let event = match crate::core::psiphon::start("") {
+                        Ok(ip) => UiEvent::Notice(format!(
+                            "Psiphon connected ({ip}); OpenCode now exits through Psiphon."
+                        )),
+                        Err(err) => UiEvent::NoticeError(format!("Psiphon didn't start: {err}")),
+                    };
+                    let _ = tx.send(event);
+                    ctx.request_repaint();
                 });
             }
             Err(err) => self.notice_error(format!("Could not switch to Psiphon: {err}")),
